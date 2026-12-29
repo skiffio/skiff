@@ -56,6 +56,7 @@ pub enum ListAction {
         namespace: String,
         kind: String,
         name: String,
+        port: Option<u16>,
     },
     Compare(CompareTarget, CompareTarget),
     NamespacesChanged(Vec<String>),
@@ -1947,13 +1948,23 @@ impl ResourceListView {
                 }
             }
 
-            if matches!(sp.kind.as_str(), "Pod" | "Service") {
+            if matches!(
+                sp.kind.as_str(),
+                "Pod" | "Service" | "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet"
+            ) {
                 if let Some(ns_s) = item.namespace.clone() {
+                    let default_port = if sp.kind == "Service" {
+                        item.raw.pointer("/spec/ports/0/port").and_then(|v| v.as_u64()).map(|p| p as u16)
+                    } else if sp.kind == "Pod" {
+                        item.raw.pointer("/spec/containers/0/ports/0/containerPort").and_then(|v| v.as_u64()).map(|p| p as u16)
+                    } else {
+                        item.raw.pointer("/spec/template/spec/containers/0/ports/0/containerPort").and_then(|v| v.as_u64()).map(|p| p as u16)
+                    };
                     let oa_pf = on_action.clone();
                     let (cp, np, kp) = (item.context.clone(), item.name.clone(), sp.kind.clone());
                     pop = pop.child(ctx_menu_row("rm-pf", "icons/plug.svg", "Port Forward", false, theme, cx.listener(move |this, _, w, cx| {
                         this.row_menu = None;
-                        oa_pf(ListAction::OpenPortForward { context: cp.clone(), namespace: ns_s.clone(), kind: kp.clone(), name: np.clone() }, w, cx);
+                        oa_pf(ListAction::OpenPortForward { context: cp.clone(), namespace: ns_s.clone(), kind: kp.clone(), name: np.clone(), port: default_port }, w, cx);
                     })));
                 }
             }

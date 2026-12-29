@@ -19,6 +19,7 @@ const TERM_PAD_Y_PX: f32 = 6.0;
 #[derive(Debug, Clone)]
 pub enum TerminalDockEvent {
     OpenUpdateModal,
+    OpenPortForwards,
 }
 
 pub struct TerminalDock {
@@ -736,12 +737,25 @@ impl Render for TerminalDock {
                     .when(self.active_port_forwards > 0, |el| {
                         el.child(
                             div()
+                                .id("term-pf-badge")
                                 .flex()
                                 .items_center()
                                 .gap(px(5.0))
+                                .h(px(20.0))
+                                .px(px(6.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.bg_hover))
                                 .text_color(theme.success_text)
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(TerminalDockEvent::OpenPortForwards);
+                                }))
                                 .child(div().size(px(6.0)).rounded_full().bg(theme.success_icon))
-                                .child(format!("{} port forward{}", self.active_port_forwards, if self.active_port_forwards == 1 { "" } else { "s" })),
+                                .child(format!(
+                                    "{} port forward{}",
+                                    self.active_port_forwards,
+                                    if self.active_port_forwards == 1 { "" } else { "s" }
+                                )),
                         )
                     })
                     .when_some(pod_debug_target, |el, dbg_target| {

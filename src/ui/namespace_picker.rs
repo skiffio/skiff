@@ -210,11 +210,14 @@ impl Render for NamespacePicker {
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                         this.open = true;
                         this.search_input.update(cx, |i, cx| i.focus(window, cx));
+                        cx.stop_propagation();
                         cx.notify();
                     }))
-                    .on_click(|_, _, cx| {
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open = true;
                         cx.stop_propagation();
-                    })
+                        cx.notify();
+                    }))
                     .child(div().flex_1().min_w_0().child(self.search_input.clone()))
                     .when(has_filter || !self.search_query.is_empty(), |el| {
                         el.child(
@@ -396,7 +399,7 @@ impl Render for NamespacePicker {
                                 |el, t| el.opacity(t).mt(px((1.0 - t) * -4.0)),
                             ),
                     )
-                    .with_priority(1),
+                    .with_priority(5),
                 )
             })
     }

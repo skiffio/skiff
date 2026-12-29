@@ -1,6 +1,7 @@
 use crate::k8s::actions::{
-    LogEvent, PodFileEntry, apply_yaml, download_pod_file, fetch_single_resource, list_pod_files,
-    read_pod_file, stream_pod_file_tail, stream_pod_logs, to_clean_yaml,
+    LogEvent, PodFileEntry, download_pod_file, fetch_single_resource, list_pod_files,
+    read_pod_file, replace_resource_yaml, stream_pod_file_tail, stream_pod_logs, to_clean_yaml,
+    update_data_key,
 };
 use crate::k8s::cache::{WatchSubscription, wait_any_change};
 use crate::k8s::contexts::ClusterPool;
@@ -211,6 +212,11 @@ pub struct ResourceDetailView {
     show_all_labels: bool,
     show_all_annotations: bool,
     revealed_secrets: HashSet<String>,
+    secret_hold_reveal: bool,
+    data_edit_key: Option<String>,
+    data_edit_input: Entity<TextInput>,
+    data_saving: bool,
+    _data_edit_sub: Subscription,
 
     // YAML tab state (1:1 Aptakube YamlView)
     yaml_editor: Entity<CodeEditor>,
@@ -321,9 +327,10 @@ impl ResourceDetailView {
         theme: ThemePalette,
         cx: &mut Context<Self>,
     ) -> Self {
+        let is_helm_virtual = spec.is_helm_virtual;
         let yaml_editor = cx.new(|cx| {
             let mut ed = CodeEditor::new("", theme, cx);
-            ed.read_only = true;
+            ed.read_only = is_helm_virtual;
             ed.borderless = true;
             ed
         });
@@ -331,6 +338,10 @@ impl ResourceDetailView {
             match ev {
                 CodeEditorEvent::Changed => {
                     this.yaml_error = None;
+                    if !this.yaml_editing && !this.spec.is_helm_virtual {
+                        this.yaml_editing = true;
+                        this.yaml_edit_seq = this.yaml_edit_seq.wrapping_add(1);
+                    }
                     this.recompute_yaml_edit_state(cx);
                     cx.notify();
                 }
@@ -368,6 +379,19 @@ impl ResourceDetailView {
             }
         });
         let log_filter_input = cx.new(|cx| TextInput::new("Find logs…", theme, cx));
+        let data_edit_input = cx.new(|cx| TextInput::new("Enter value…", theme, cx).with_text_size(12.5));
+        let data_edit_sub = cx.subscribe(&data_edit_input, |this, _, ev: &TextInputEvent, cx| {
+            match ev {
+                TextInputEvent::Submitted(_) => {
+                    this.save_inline_data_edit(cx);
+                }
+                TextInputEvent::Escaped => {
+                    this.data_edit_key = None;
+                    cx.notify();
+                }
+                TextInputEvent::Changed(_) => {}
+            }
+        });
         let sub = cx.subscribe(&log_filter_input, |this, _, ev: &TextInputEvent, cx| {
             match ev {
                 TextInputEvent::Changed(v) => {
@@ -448,6 +472,11 @@ impl ResourceDetailView {
             show_all_labels: false,
             show_all_annotations: false,
             revealed_secrets: HashSet::new(),
+            secret_hold_reveal: false,
+            data_edit_key: None,
+            data_edit_input,
+            data_saving: false,
+            _data_edit_sub: data_edit_sub,
             yaml_editor,
             yaml_editing: false,
             yaml_base: String::new(),
@@ -532,12 +561,71 @@ impl ResourceDetailView {
             i.theme = theme;
             cx.notify();
         });
+        self.data_edit_input.update(cx, |i, cx| {
+            i.theme = theme;
+            cx.notify();
+        });
     }
 
     pub fn is_input_focused(&self, window: &gpui::Window, cx: &gpui::App) -> bool {
         self.yaml_editing
+            || self.data_edit_key.is_some()
             || self.yaml_editor.read(cx).focus_handle(cx).is_focused(window)
             || self.log_filter_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.data_edit_input.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    fn save_inline_data_edit(&mut self, cx: &mut Context<Self>) {
+        if self.data_saving {
+            return;
+        }
+        let Some(key) = self.data_edit_key.clone() else {
+            return;
+        };
+        let Some(ns) = self.namespace.clone() else {
+            return;
+        };
+        let new_val = self.data_edit_input.read(cx).value().to_string();
+        self.data_saving = true;
+        cx.notify();
+
+        let pool = self.pool.clone();
+        let ctx = self.context.clone();
+        let spec = self.spec.clone();
+        let name = self.name.clone();
+        let key_task = key.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::spawn(async move {
+            let res = update_data_key(&pool, &ctx, &spec, &ns, &name, &key_task, &new_val).await;
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    this.data_saving = false;
+                    match res {
+                        Ok(()) => {
+                            this.data_edit_key = None;
+                            this.pending_toast_emit = Some((
+                                format!("Updated {key}"),
+                                None,
+                                false,
+                            ));
+                            this.refresh(cx);
+                        }
+                        Err(e) => {
+                            this.pending_toast_emit = Some((
+                                format!("Failed to update {key}"),
+                                Some(e.to_string()),
+                                true,
+                            ));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -1254,6 +1342,9 @@ impl ResourceDetailView {
     fn sync_yaml_editor(&mut self, cx: &mut Context<Self>) {
         if let Some(ref raw) = self.raw {
             if let Ok(text) = to_clean_yaml(raw, self.show_managed_fields) {
+                if text == self.yaml_base && self.yaml_editor.read(cx).value() == text {
+                    return;
+                }
                 self.yaml_base = text.clone();
                 self.yaml_server_latest = None;
                 self.yaml_editor.update(cx, |ed, cx| {
@@ -1299,11 +1390,25 @@ impl ResourceDetailView {
         self.yaml_change_count = 0;
         self.yaml_parse_err = None;
         self.yaml_error = None;
+        let is_helm = self.spec.is_helm_virtual;
         self.yaml_editor.update(cx, |e, cx| {
-            e.read_only = true;
+            e.read_only = is_helm;
             cx.notify();
         });
-        self.sync_yaml_editor(cx);
+        let base = self.yaml_base.clone();
+        if let Some(ref raw) = self.raw {
+            if let Ok(text) = to_clean_yaml(raw, self.show_managed_fields) {
+                self.yaml_base = text.clone();
+                self.yaml_editor.update(cx, |ed, cx| {
+                    ed.set_value(text, cx);
+                });
+                cx.notify();
+                return;
+            }
+        }
+        self.yaml_editor.update(cx, |ed, cx| {
+            ed.set_value(base, cx);
+        });
         cx.notify();
     }
 
@@ -1425,23 +1530,51 @@ impl ResourceDetailView {
         self.yaml_error = None;
         let pool = self.pool.clone();
         let ctx = self.context.clone();
+        let spec = self.spec.clone();
+        let ns = self.namespace.clone();
+        let name = self.name.clone();
+        let fallback_rv = self
+            .raw
+            .as_ref()
+            .and_then(|r| r.pointer("/metadata/resourceVersion"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
         let (tx, rx) = async_channel::bounded(1);
         runtime::spawn(async move {
-            let _ = tx.send(apply_yaml(&pool, &ctx, &yaml).await).await;
+            let res = replace_resource_yaml(
+                &pool,
+                &ctx,
+                &spec,
+                ns.as_deref(),
+                &name,
+                fallback_rv.as_deref(),
+                &yaml,
+            )
+            .await;
+            let _ = tx.send(res).await;
         });
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |this, cx| {
                     match res {
-                        Ok(_) => {
+                        Ok(updated) => {
                             this.yaml_editing = false;
                             this.yaml_overlay = None;
                             this.yaml_server_latest = None;
+                            this.yaml_diff_lines.clear();
+                            this.yaml_change_count = 0;
+                            this.yaml_parse_err = None;
                             this.yaml_error = None;
+                            let is_helm = this.spec.is_helm_virtual;
                             this.yaml_editor.update(cx, |e, cx| {
-                                e.read_only = true;
+                                e.read_only = is_helm;
                                 cx.notify();
                             });
+                            this.pending_toast_emit = Some((
+                                "YAML Applied".to_string(),
+                                Some(format!("Updated {updated}")),
+                                false,
+                            ));
                             this.refresh(cx);
                         }
                         Err(e) => {
@@ -2768,18 +2901,39 @@ impl ResourceDetailView {
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                let mut changed = false;
                 if this.hscroll_drag.take().is_some() {
+                    changed = true;
+                }
+                if this.secret_hold_reveal {
+                    this.secret_hold_reveal = false;
+                    changed = true;
+                }
+                if changed {
                     cx.notify();
                 }
             }))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                let mut changed = false;
                 if this.hscroll_drag.take().is_some() {
+                    changed = true;
+                }
+                if this.secret_hold_reveal {
+                    this.secret_hold_reveal = false;
+                    changed = true;
+                }
+                if changed {
                     cx.notify();
                 }
             }))
             // Detail keyboard shortcuts: Cmd/Ctrl+C copies selected log lines, Escape clears selection, e=YAML, l=Logs, Left/Right cycles sub-tabs
             .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, w, cx| {
-                if this.yaml_editing || this.log_filter_input.read(cx).focus_handle(cx).is_focused(w) {
+                if this.yaml_editing
+                    || this.data_edit_key.is_some()
+                    || this.yaml_editor.read(cx).focus_handle(cx).is_focused(w)
+                    || this.log_filter_input.read(cx).focus_handle(cx).is_focused(w)
+                    || this.data_edit_input.read(cx).focus_handle(cx).is_focused(w)
+                {
                     return;
                 }
                 if crate::theme::is_primary_modifier(&ev.keystroke.modifiers) {
@@ -3740,202 +3894,889 @@ impl ResourceDetailView {
             }
             "Secret" => {
                 let sec_type = raw.get("type").and_then(|v| v.as_str()).unwrap_or("Opaque").to_string();
+                let immutable = raw.get("immutable").and_then(|v| v.as_bool()).unwrap_or(false);
                 scroll = scroll.child(
-                    div().w_full().flex_shrink_0().px(px(2.0))
-                        .child(node_grid_field("Type", sec_type, theme)),
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_start()
+                        .gap(px(16.0))
+                        .px(px(2.0))
+                        .child(node_grid_field("Type", sec_type, theme))
+                        .child(node_grid_field("Immutable", if immutable { "Yes" } else { "No" }.to_string(), theme))
+                        .child(div().flex_1())
+                        .child(div().flex_1()),
                 );
-                if let Some(data) = raw.get("data").and_then(|v| v.as_object()) {
-                    let all_keys: Vec<String> = data.keys().cloned().collect();
-                    let all_revealed = !all_keys.is_empty() && all_keys.iter().all(|k| self.revealed_secrets.contains(k));
-                    let keys_for_toggle = all_keys.clone();
-                    let mut sec_rows = div().flex().flex_col().gap(px(10.0)).w_full();
-                    for (k, v) in data {
-                        let raw_b64 = v.as_str().unwrap_or("").to_string();
-                        let revealed = self.revealed_secrets.contains(k);
-                        let decoded = BASE64
+
+                let data_entries: Vec<(String, String)> = raw
+                    .get("data")
+                    .and_then(|v| v.as_object())
+                    .map(|m| {
+                        m.iter()
+                            .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let env_payload = format_env_export(
+                    data_entries.iter().map(|(k, raw_b64)| {
+                        let dec = BASE64
                             .decode(raw_b64.trim())
                             .ok()
                             .and_then(|b| String::from_utf8(b).ok())
                             .unwrap_or_else(|| raw_b64.clone());
-                        let display_val = if revealed { decoded.clone() } else { "••••••••••••••••".to_string() };
-                        let k_toggle = k.clone();
-                        let k_copy = k.clone();
-                        let oa_copy = on_action.clone();
-                        sec_rows = sec_rows.child(
+                        (k.as_str(), dec)
+                    }),
+                );
+
+                let holding = self.secret_hold_reveal;
+                let oa_copy_all = on_action.clone();
+                let data_count = data_entries.len();
+
+                let header_row = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(section_title("Data", theme))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_subtle)
+                                    .child(format!("({data_count})")),
+                            ),
+                    )
+                    .when(data_count > 0, |el| {
+                        el.child(
                             div()
-                                .p(px(12.0))
-                                .rounded(px(8.0))
-                                .bg(theme.bg_default)
-                                .border_1()
-                                .border_color(theme.border_default)
                                 .flex()
-                                .flex_col()
+                                .items_center()
                                 .gap(px(6.0))
                                 .child(
                                     div()
+                                        .id("sec-hold-reveal")
+                                        .h(px(28.0))
+                                        .px(px(10.0))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(if holding {
+                                            theme.brand_500
+                                        } else {
+                                            theme.border_default
+                                        })
+                                        .bg(if holding {
+                                            theme.brand_subtle
+                                        } else {
+                                            theme.bg_default
+                                        })
+                                        .hover(|s| {
+                                            if holding {
+                                                s.bg(theme.brand_subtle)
+                                            } else {
+                                                s.bg(theme.bg_hover)
+                                            }
+                                        })
                                         .flex()
                                         .items_center()
-                                        .justify_between()
-                                        .child(div().text_size(px(12.5)).font_weight(gpui::FontWeight::MEDIUM).text_color(theme.text_strong).font_family(crate::theme::MONO_FONT).child(k.clone()))
-                                        .child(
-                                            div().flex().items_center().gap(px(4.0))
-                                                .child(
-                                                    btn_ghost(gpui::SharedString::from(format!("sec-rev-{k}")), theme)
-                                                        .size(px(24.0))
-                                                        .p_0()
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            if !this.revealed_secrets.remove(&k_toggle) {
-                                                                this.revealed_secrets.insert(k_toggle.clone());
-                                                            }
-                                                            cx.notify();
-                                                        }))
-                                                        .child(icon_svg(if revealed { "icons/eye-off.svg" } else { "icons/eye.svg" }, 13.5, theme.icon_muted)),
-                                                )
-                                                .child(
-                                                    btn_ghost(gpui::SharedString::from(format!("sec-cpy-{k}")), theme)
-                                                        .size(px(24.0))
-                                                        .p_0()
-                                                        .on_click(cx.listener(move |_, _, window, cx| {
-                                                            cx.write_to_clipboard(ClipboardItem::new_string(decoded.clone()));
-                                                            oa_copy(DetailAction::Toast { title: format!("Copied {k_copy}"), message: None, is_error: false }, window, cx);
-                                                        }))
-                                                        .child(icon_svg("icons/copy.svg", 13.0, theme.icon_muted)),
-                                                ),
-                                        ),
+                                        .gap(px(6.0))
+                                        .cursor_pointer()
+                                        .text_size(px(12.5))
+                                        .text_color(if holding {
+                                            theme.brand_400
+                                        } else {
+                                            theme.text_default
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.secret_hold_reveal = true;
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .on_mouse_up(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                if this.secret_hold_reveal {
+                                                    this.secret_hold_reveal = false;
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        )
+                                        .on_mouse_up_out(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                if this.secret_hold_reveal {
+                                                    this.secret_hold_reveal = false;
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        )
+                                        .child(icon_svg(
+                                            "icons/eye.svg",
+                                            13.5,
+                                            if holding { theme.brand_400 } else { theme.icon_muted },
+                                        ))
+                                        .child("Hold to Reveal All"),
                                 )
-                                .child(div().font_family(crate::theme::MONO_FONT).text_size(px(12.0)).text_color(theme.text_muted).child(display_val)),
+                                .child(
+                                    btn_outline("sec-copy-all", "", theme)
+                                        .h(px(28.0))
+                                        .px(px(10.0))
+                                        .gap(px(6.0))
+                                        .text_size(px(12.5))
+                                        .on_click(cx.listener(move |_, _, window, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(env_payload.clone()));
+                                            oa_copy_all(
+                                                DetailAction::Toast {
+                                                    title: "Copied all keys".into(),
+                                                    message: None,
+                                                    is_error: false,
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(icon_svg("icons/copy.svg", 13.0, theme.icon_muted))
+                                        .child("Copy All"),
+                                ),
+                        )
+                    });
+
+                let body = if data_entries.is_empty() {
+                    div()
+                        .py(px(12.0))
+                        .text_size(px(13.0))
+                        .text_color(theme.text_subtle)
+                        .child("No data entries")
+                } else {
+                    let mut tbl = div().flex().flex_col().w_full();
+                    tbl = tbl.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(30.0))
+                            .border_b_1()
+                            .border_color(theme.border_default)
+                            .text_size(px(12.0))
+                            .text_color(theme.text_subtle)
+                            .child(div().w(px(300.0)).flex_shrink_0().pr(px(16.0)).child("Key"))
+                            .child(div().flex_1().min_w_0().pr(px(12.0)).child("Value"))
+                            .child(div().w(px(88.0)).flex_shrink_0()),
+                    );
+
+                    for (idx, (k, raw_b64)) in data_entries.iter().enumerate() {
+                        let decoded_bytes = BASE64.decode(raw_b64.trim()).ok();
+                        let byte_len = decoded_bytes
+                            .as_ref()
+                            .map(|b| b.len())
+                            .unwrap_or(raw_b64.len());
+                        let (is_binary, decoded_text) = match decoded_bytes {
+                            Some(bytes) => match String::from_utf8(bytes) {
+                                Ok(s) => (false, s),
+                                Err(_) => (true, raw_b64.clone()),
+                            },
+                            None => (false, raw_b64.clone()),
+                        };
+                        let (fmt_tag, display_text) = if is_binary {
+                            (Some("Binary"), format!("Binary data ({})", format_data_size(byte_len)))
+                        } else {
+                            detect_data_format(k, &decoded_text)
+                        };
+
+                        let pinned_revealed = self.revealed_secrets.contains(k);
+                        let is_revealed = pinned_revealed || self.secret_hold_reveal;
+                        let is_editing_row = self.data_edit_key.as_deref() == Some(k.as_str());
+                        let is_multiline = display_text.contains('\n') || fmt_tag.is_some();
+
+                        let k_toggle = k.clone();
+                        let k_toggle_val = k.clone();
+                        let k_copy = k.clone();
+                        let k_edit = k.clone();
+                        let decoded_for_copy = decoded_text.clone();
+                        let decoded_for_edit = decoded_text.clone();
+                        let oa_copy = on_action.clone();
+                        let saving = self.data_saving;
+
+                        let value_el = if is_editing_row {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .w_full()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.bg_card)
+                                        .border_1()
+                                        .border_color(theme.border_focus)
+                                        .font_family(crate::theme::MONO_FONT)
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .child(self.data_edit_input.clone()),
+                                )
+                                .child(
+                                    btn_primary(
+                                        gpui::SharedString::from(format!("sec-save-{idx}")),
+                                        if saving { "Saving…" } else { "Save" },
+                                        theme,
+                                    )
+                                    .h(px(26.0))
+                                    .px(px(10.0))
+                                    .text_size(px(12.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_inline_data_edit(cx);
+                                    })),
+                                )
+                                .child(
+                                    btn_outline(
+                                        gpui::SharedString::from(format!("sec-cancel-{idx}")),
+                                        "Cancel",
+                                        theme,
+                                    )
+                                    .h(px(26.0))
+                                    .px(px(8.0))
+                                    .text_size(px(12.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.data_edit_key = None;
+                                        cx.notify();
+                                    })),
+                                )
+                                .into_any_element()
+                        } else if !is_revealed {
+                            let dot_count = decoded_text.chars().count().clamp(8, 28);
+                            let mask = if byte_len == 0 {
+                                "(empty)".to_string()
+                            } else {
+                                "•".repeat(dot_count)
+                            };
+                            div()
+                                .id(("sec-mask", idx))
+                                .cursor_pointer()
+                                .font_family(crate::theme::MONO_FONT)
+                                .text_size(px(13.0))
+                                .text_color(if byte_len == 0 {
+                                    theme.text_placeholder
+                                } else {
+                                    theme.text_subtle
+                                })
+                                .hover(|s| s.text_color(theme.text_default))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.revealed_secrets.remove(&k_toggle_val) {
+                                        this.revealed_secrets.insert(k_toggle_val.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(mask)
+                                .into_any_element()
+                        } else if display_text.is_empty() {
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(theme.text_placeholder)
+                                .child("(empty)")
+                                .into_any_element()
+                        } else if is_multiline {
+                            div()
+                                .w_full()
+                                .p(px(10.0))
+                                .rounded(px(6.0))
+                                .bg(theme.bg_card)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .font_family(crate::theme::MONO_FONT)
+                                .text_size(px(12.0))
+                                .text_color(theme.text_default)
+                                .child(display_text)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .w_full()
+                                .font_family(crate::theme::MONO_FONT)
+                                .text_size(px(13.0))
+                                .text_color(theme.text_default)
+                                .child(display_text)
+                                .into_any_element()
+                        };
+
+                        let mut meta_line = div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.0))
+                            .text_color(theme.text_placeholder)
+                            .child(format_data_size(byte_len));
+                        if let Some(tag) = fmt_tag {
+                            meta_line = meta_line.child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(0.5))
+                                    .rounded(px(4.0))
+                                    .bg(theme.bg_muted)
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_subtle)
+                                    .child(tag),
+                            );
+                        }
+
+                        tbl = tbl.child(
+                            div()
+                                .id(("sec-data-row", idx))
+                                .flex()
+                                .items_start()
+                                .w_full()
+                                .py(px(10.0))
+                                .border_b_1()
+                                .border_color(theme.border_subtle)
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .child(
+                                    div()
+                                        .w(px(300.0))
+                                        .flex_shrink_0()
+                                        .pr(px(16.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .font_family(crate::theme::MONO_FONT)
+                                                .text_size(px(13.0))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.text_strong)
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .whitespace_nowrap()
+                                                .child(k.clone()),
+                                        )
+                                        .child(meta_line),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .pr(px(12.0))
+                                        .pt(px(1.0))
+                                        .child(value_el),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(88.0))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(2.0))
+                                        .child(
+                                            btn_ghost(gpui::SharedString::from(format!("sec-rev-{idx}")), theme)
+                                                .size(px(26.0))
+                                                .p_0()
+                                                .when(pinned_revealed, |el| el.bg(theme.brand_subtle))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if !this.revealed_secrets.remove(&k_toggle) {
+                                                        this.revealed_secrets.insert(k_toggle.clone());
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(icon_svg(
+                                                    if is_revealed { "icons/eye-off.svg" } else { "icons/eye.svg" },
+                                                    13.5,
+                                                    if pinned_revealed { theme.brand_400 } else { theme.icon_muted },
+                                                )),
+                                        )
+                                        .child(
+                                            btn_ghost(gpui::SharedString::from(format!("sec-cpy-{idx}")), theme)
+                                                .size(px(26.0))
+                                                .p_0()
+                                                .on_click(cx.listener(move |_, _, window, cx| {
+                                                    cx.write_to_clipboard(ClipboardItem::new_string(decoded_for_copy.clone()));
+                                                    oa_copy(
+                                                        DetailAction::Toast {
+                                                            title: format!("Copied {k_copy}"),
+                                                            message: None,
+                                                            is_error: false,
+                                                        },
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(icon_svg("icons/copy.svg", 13.0, theme.icon_muted)),
+                                        )
+                                        .when(!immutable && !is_binary, |el| {
+                                            let is_ml = decoded_for_edit.contains('\n');
+                                            el.child(
+                                                btn_ghost(gpui::SharedString::from(format!("sec-ed-{idx}")), theme)
+                                                    .size(px(26.0))
+                                                    .p_0()
+                                                    .when(is_editing_row, |e| e.bg(theme.brand_subtle))
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        if is_ml {
+                                                            this.subtab = DetailSubTab::Yaml;
+                                                            this.enter_yaml_edit(cx);
+                                                            let fh = this.yaml_editor.read(cx).focus_handle(cx);
+                                                            window.focus(&fh, cx);
+                                                        } else if this.data_edit_key.as_deref() == Some(k_edit.as_str()) {
+                                                            this.data_edit_key = None;
+                                                        } else {
+                                                            this.data_edit_key = Some(k_edit.clone());
+                                                            this.revealed_secrets.insert(k_edit.clone());
+                                                            let val_init = decoded_for_edit.clone();
+                                                            this.data_edit_input.update(cx, |inp, cx| {
+                                                                inp.set_value(val_init, cx);
+                                                            });
+                                                            let fh = this.data_edit_input.read(cx).focus_handle(cx);
+                                                            window.focus(&fh, cx);
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .child(icon_svg(
+                                                        "icons/edit.svg",
+                                                        13.0,
+                                                        if is_editing_row { theme.brand_400 } else { theme.icon_muted },
+                                                    )),
+                                            )
+                                        }),
+                                ),
                         );
                     }
-                    let env_payload: String = data
-                        .iter()
-                        .map(|(k, v)| {
-                            let raw_b64 = v.as_str().unwrap_or("");
-                            let dec = BASE64
-                                .decode(raw_b64.trim())
-                                .ok()
-                                .and_then(|b| String::from_utf8(b).ok())
-                                .unwrap_or_else(|| raw_b64.to_string());
-                            if dec.contains([' ', '\t', '\n', '"', '\'', '#', '\\']) {
-                                let escaped = dec
-                                    .replace('\\', "\\\\")
-                                    .replace('"', "\\\"")
-                                    .replace('\n', "\\n");
-                                format!("{k}=\"{escaped}\"")
-                            } else {
-                                format!("{k}={dec}")
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let oa_copy_env = on_action.clone();
-                    scroll = scroll.child(
-                        div().w_full().flex_shrink_0().flex().flex_col().gap(px(10.0))
-                            .child(
-                                div().flex().items_center().justify_between()
-                                    .child(div().text_size(px(15.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.text_strong).child(format!("Data ({})", data.len())))
-                                    .when(!all_keys.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .when(all_revealed, |r| {
-                                                    r.child(
-                                                        btn_ghost("sec-copy-env", theme)
-                                                            .h(px(26.0))
-                                                            .px(px(8.0))
-                                                            .on_click(cx.listener(move |_, _, window, cx| {
-                                                                cx.write_to_clipboard(ClipboardItem::new_string(env_payload.clone()));
-                                                                oa_copy_env(
-                                                                    DetailAction::Toast {
-                                                                        title: "Copied all keys as .env".into(),
-                                                                        message: None,
-                                                                        is_error: false,
-                                                                    },
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            }))
-                                                            .child(icon_svg("icons/copy.svg", 13.0, theme.icon_muted))
-                                                            .child("Copy .env"),
-                                                    )
-                                                })
-                                                .child(
-                                                    btn_outline("sec-toggle-all", if all_revealed { "Hide All" } else { "Reveal All" }, theme)
-                                                        .h(px(26.0))
-                                                        .px(px(8.0))
-                                                        .text_size(px(12.0))
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            if all_revealed {
-                                                                this.revealed_secrets.clear();
-                                                            } else {
-                                                                for k in &keys_for_toggle {
-                                                                    this.revealed_secrets.insert(k.clone());
-                                                                }
-                                                            }
-                                                            cx.notify();
-                                                        })),
-                                                ),
-                                        )
-                                    }),
-                            )
-                            .child(sec_rows),
-                    );
-                }
+                    tbl
+                };
+
+                scroll = scroll.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(header_row)
+                        .child(body),
+                );
             }
             "ConfigMap" => {
-                if let Some(data) = raw.get("data").and_then(|v| v.as_object()) {
-                    let mut cm_rows = div().flex().flex_col().gap(px(10.0)).w_full();
-                    for (k, v) in data {
-                        let val_str = v.as_str().unwrap_or("").to_string();
-                        let val_cpy = val_str.clone();
-                        let k_cpy = k.clone();
-                        let oa_copy = on_action.clone();
-                        cm_rows = cm_rows.child(
-                            div()
-                                .p(px(12.0))
-                                .rounded(px(8.0))
-                                .bg(theme.bg_default)
-                                .border_1()
-                                .border_color(theme.border_default)
-                                .flex()
-                                .flex_col()
+                let immutable = raw.get("immutable").and_then(|v| v.as_bool()).unwrap_or(false);
+                scroll = scroll.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_start()
+                        .gap(px(16.0))
+                        .px(px(2.0))
+                        .child(node_grid_field("Immutable", if immutable { "Yes" } else { "No" }.to_string(), theme))
+                        .child(div().flex_1())
+                        .child(div().flex_1())
+                        .child(div().flex_1()),
+                );
+
+                let data_entries: Vec<(String, String)> = raw
+                    .get("data")
+                    .and_then(|v| v.as_object())
+                    .map(|m| {
+                        m.iter()
+                            .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let env_payload = format_env_export(
+                    data_entries.iter().map(|(k, v)| (k.as_str(), v.clone())),
+                );
+                let oa_copy_all = on_action.clone();
+                let data_count = data_entries.len();
+
+                let header_row = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(section_title("Data", theme))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_subtle)
+                                    .child(format!("({data_count})")),
+                            ),
+                    )
+                    .when(data_count > 0, |el| {
+                        el.child(
+                            btn_outline("cm-copy-all", "", theme)
+                                .h(px(28.0))
+                                .px(px(10.0))
                                 .gap(px(6.0))
+                                .text_size(px(12.5))
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(env_payload.clone()));
+                                    oa_copy_all(
+                                        DetailAction::Toast {
+                                            title: "Copied all keys".into(),
+                                            message: None,
+                                            is_error: false,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(icon_svg("icons/copy.svg", 13.0, theme.icon_muted))
+                                .child("Copy All"),
+                        )
+                    });
+
+                let body = if data_entries.is_empty() {
+                    div()
+                        .py(px(12.0))
+                        .text_size(px(13.0))
+                        .text_color(theme.text_subtle)
+                        .child("No data entries")
+                } else {
+                    let mut tbl = div().flex().flex_col().w_full();
+                    tbl = tbl.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(30.0))
+                            .border_b_1()
+                            .border_color(theme.border_default)
+                            .text_size(px(12.0))
+                            .text_color(theme.text_subtle)
+                            .child(div().w(px(300.0)).flex_shrink_0().pr(px(16.0)).child("Key"))
+                            .child(div().flex_1().min_w_0().pr(px(12.0)).child("Value"))
+                            .child(div().w(px(64.0)).flex_shrink_0()),
+                    );
+
+                    for (idx, (k, val_str)) in data_entries.iter().enumerate() {
+                        let (fmt_tag, display_text) = detect_data_format(k, val_str);
+                        let is_editing_row = self.data_edit_key.as_deref() == Some(k.as_str());
+                        let is_multiline = display_text.contains('\n') || fmt_tag.is_some();
+                        let val_cpy = val_str.clone();
+                        let val_ed = val_str.clone();
+                        let k_cpy = k.clone();
+                        let k_ed = k.clone();
+                        let oa_copy = on_action.clone();
+                        let saving = self.data_saving;
+
+                        let value_el = if is_editing_row {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .w_full()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.bg_card)
+                                        .border_1()
+                                        .border_color(theme.border_focus)
+                                        .font_family(crate::theme::MONO_FONT)
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .child(self.data_edit_input.clone()),
+                                )
+                                .child(
+                                    btn_primary(
+                                        gpui::SharedString::from(format!("cm-save-{idx}")),
+                                        if saving { "Saving…" } else { "Save" },
+                                        theme,
+                                    )
+                                    .h(px(26.0))
+                                    .px(px(10.0))
+                                    .text_size(px(12.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_inline_data_edit(cx);
+                                    })),
+                                )
+                                .child(
+                                    btn_outline(
+                                        gpui::SharedString::from(format!("cm-cancel-{idx}")),
+                                        "Cancel",
+                                        theme,
+                                    )
+                                    .h(px(26.0))
+                                    .px(px(8.0))
+                                    .text_size(px(12.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.data_edit_key = None;
+                                        cx.notify();
+                                    })),
+                                )
+                                .into_any_element()
+                        } else if display_text.is_empty() {
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(theme.text_placeholder)
+                                .child("(empty)")
+                                .into_any_element()
+                        } else if is_multiline {
+                            div()
+                                .w_full()
+                                .p(px(10.0))
+                                .rounded(px(6.0))
+                                .bg(theme.bg_card)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .font_family(crate::theme::MONO_FONT)
+                                .text_size(px(12.0))
+                                .text_color(theme.text_default)
+                                .child(display_text)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .w_full()
+                                .font_family(crate::theme::MONO_FONT)
+                                .text_size(px(13.0))
+                                .text_color(theme.text_default)
+                                .child(display_text)
+                                .into_any_element()
+                        };
+
+                        let mut meta_line = div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.0))
+                            .text_color(theme.text_placeholder)
+                            .child(format_data_size(val_str.len()));
+                        if let Some(tag) = fmt_tag {
+                            meta_line = meta_line.child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(0.5))
+                                    .rounded(px(4.0))
+                                    .bg(theme.bg_muted)
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_subtle)
+                                    .child(tag),
+                            );
+                        }
+
+                        tbl = tbl.child(
+                            div()
+                                .id(("cm-data-row", idx))
+                                .flex()
+                                .items_start()
+                                .w_full()
+                                .py(px(10.0))
+                                .border_b_1()
+                                .border_color(theme.border_subtle)
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .child(
+                                    div()
+                                        .w(px(300.0))
+                                        .flex_shrink_0()
+                                        .pr(px(16.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .font_family(crate::theme::MONO_FONT)
+                                                .text_size(px(13.0))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.text_strong)
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .whitespace_nowrap()
+                                                .child(k.clone()),
+                                        )
+                                        .child(meta_line),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .pr(px(12.0))
+                                        .pt(px(1.0))
+                                        .child(value_el),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(64.0))
+                                        .flex_shrink_0()
                                         .flex()
                                         .items_center()
-                                        .justify_between()
-                                        .child(div().text_size(px(12.5)).font_weight(gpui::FontWeight::MEDIUM).text_color(theme.text_strong).font_family(crate::theme::MONO_FONT).child(k.clone()))
+                                        .justify_end()
+                                        .gap(px(2.0))
                                         .child(
-                                            btn_ghost(gpui::SharedString::from(format!("cm-cpy-{k}")), theme)
-                                                .size(px(24.0))
+                                            btn_ghost(gpui::SharedString::from(format!("cm-cpy-{idx}")), theme)
+                                                .size(px(26.0))
                                                 .p_0()
                                                 .on_click(cx.listener(move |_, _, window, cx| {
                                                     cx.write_to_clipboard(ClipboardItem::new_string(val_cpy.clone()));
-                                                    oa_copy(DetailAction::Toast { title: format!("Copied {k_cpy}"), message: None, is_error: false }, window, cx);
+                                                    oa_copy(
+                                                        DetailAction::Toast {
+                                                            title: format!("Copied {k_cpy}"),
+                                                            message: None,
+                                                            is_error: false,
+                                                        },
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(icon_svg("icons/copy.svg", 13.0, theme.icon_muted)),
+                                        )
+                                        .when(!immutable, |el| {
+                                            let is_ml = val_ed.contains('\n');
+                                            el.child(
+                                                btn_ghost(gpui::SharedString::from(format!("cm-ed-{idx}")), theme)
+                                                    .size(px(26.0))
+                                                    .p_0()
+                                                    .when(is_editing_row, |e| e.bg(theme.brand_subtle))
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        if is_ml {
+                                                            this.subtab = DetailSubTab::Yaml;
+                                                            this.enter_yaml_edit(cx);
+                                                            let fh = this.yaml_editor.read(cx).focus_handle(cx);
+                                                            window.focus(&fh, cx);
+                                                        } else if this.data_edit_key.as_deref() == Some(k_ed.as_str()) {
+                                                            this.data_edit_key = None;
+                                                        } else {
+                                                            this.data_edit_key = Some(k_ed.clone());
+                                                            let val_init = val_ed.clone();
+                                                            this.data_edit_input.update(cx, |inp, cx| {
+                                                                inp.set_value(val_init, cx);
+                                                            });
+                                                            let fh = this.data_edit_input.read(cx).focus_handle(cx);
+                                                            window.focus(&fh, cx);
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .child(icon_svg(
+                                                        "icons/edit.svg",
+                                                        13.0,
+                                                        if is_editing_row { theme.brand_400 } else { theme.icon_muted },
+                                                    )),
+                                            )
+                                        }),
+                                ),
+                        );
+                    }
+                    tbl
+                };
+
+                scroll = scroll.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(header_row)
+                        .child(body),
+                );
+
+                if let Some(bdata) = raw.get("binaryData").and_then(|v| v.as_object()).filter(|m| !m.is_empty()) {
+                    let mut btbl = div().flex().flex_col().w_full();
+                    btbl = btbl.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(30.0))
+                            .border_b_1()
+                            .border_color(theme.border_default)
+                            .text_size(px(12.0))
+                            .text_color(theme.text_subtle)
+                            .child(div().w(px(300.0)).flex_shrink_0().pr(px(16.0)).child("Key"))
+                            .child(div().flex_1().min_w_0().pr(px(12.0)).child("Size"))
+                            .child(div().w(px(40.0)).flex_shrink_0()),
+                    );
+                    for (bi, (k, v)) in bdata.iter().enumerate() {
+                        let b64 = v.as_str().unwrap_or("").to_string();
+                        let decoded_len = BASE64.decode(b64.trim()).map(|b| b.len()).unwrap_or(b64.len());
+                        let k_cpy = k.clone();
+                        let oa_copy = on_action.clone();
+                        btbl = btbl.child(
+                            div()
+                                .id(("cm-bin-row", bi))
+                                .flex()
+                                .items_center()
+                                .h(px(36.0))
+                                .border_b_1()
+                                .border_color(theme.border_subtle)
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .child(
+                                    div()
+                                        .w(px(300.0))
+                                        .flex_shrink_0()
+                                        .pr(px(16.0))
+                                        .font_family(crate::theme::MONO_FONT)
+                                        .text_size(px(13.0))
+                                        .text_color(theme.text_strong)
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .child(k.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.5))
+                                        .text_color(theme.text_subtle)
+                                        .child(format!("Binary ({})", format_data_size(decoded_len))),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(40.0))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .justify_end()
+                                        .child(
+                                            btn_ghost(gpui::SharedString::from(format!("cm-bcpy-{bi}")), theme)
+                                                .size(px(26.0))
+                                                .p_0()
+                                                .on_click(cx.listener(move |_, _, window, cx| {
+                                                    cx.write_to_clipboard(ClipboardItem::new_string(b64.clone()));
+                                                    oa_copy(
+                                                        DetailAction::Toast {
+                                                            title: format!("Copied {k_cpy} (base64)"),
+                                                            message: None,
+                                                            is_error: false,
+                                                        },
+                                                        window,
+                                                        cx,
+                                                    );
                                                 }))
                                                 .child(icon_svg("icons/copy.svg", 13.0, theme.icon_muted)),
                                         ),
-                                )
-                                .child(div().font_family(crate::theme::MONO_FONT).text_size(px(12.0)).text_color(theme.text_muted).child(val_str)),
+                                ),
                         );
                     }
                     scroll = scroll.child(
-                        div().w_full().flex_shrink_0().flex().flex_col().gap(px(10.0))
-                            .child(div().text_size(px(15.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.text_strong).child(format!("Data ({})", data.len())))
-                            .child(cm_rows),
-                    );
-                }
-                if let Some(bdata) = raw.get("binaryData").and_then(|v| v.as_object()).filter(|m| !m.is_empty()) {
-                    scroll = scroll.child(
-                        div().w_full().flex_shrink_0().flex().flex_col().gap(px(8.0))
-                            .child(div().text_size(px(15.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.text_strong).child(format!("Binary Data ({})", bdata.len())))
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
                             .child(
-                                div().flex().flex_wrap().gap(px(6.0)).children(
-                                    bdata.iter().map(|(k, v)| chip(format!("{k} ({} bytes b64)", v.as_str().map(|s| s.len()).unwrap_or(0)), theme)),
-                                ),
-                            ),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(section_title("Binary Data", theme))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(theme.text_subtle)
+                                            .child(format!("({})", bdata.len())),
+                                    ),
+                            )
+                            .child(btbl),
                     );
                 }
             }
@@ -9561,6 +10402,7 @@ impl ResourceDetailView {
                             .bg(theme.bg_subtle)
                             .border_1()
                             .border_color(theme.border_default)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(icon_svg("icons/search.svg", 11.5, theme.icon_muted))
                             .child(div().flex_1().min_w_0().child(self.log_filter_input.clone()))
                             .when(!self.log_filter.is_empty(), |el| {
@@ -13053,4 +13895,56 @@ fn compute_yaml_line_diff(old_yaml: &str, new_yaml: &str) -> (Vec<(char, String)
     }
 
     (raw_ops, changes)
+}
+
+fn format_env_export<'a>(entries: impl Iterator<Item = (&'a str, String)>) -> String {
+    entries
+        .map(|(k, val)| {
+            if val.contains([' ', '\t', '\n', '"', '\'', '#', '\\']) {
+                let escaped = val
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('\n', "\\n");
+                format!("{k}=\"{escaped}\"")
+            } else {
+                format!("{k}={val}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_data_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn detect_data_format(key: &str, text: &str) -> (Option<&'static str>, String) {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("-----BEGIN CERTIFICATE-----") {
+        return (Some("PEM Certificate"), text.to_string());
+    }
+    if trimmed.starts_with("-----BEGIN ") && trimmed.contains("PRIVATE KEY") {
+        return (Some("Private Key"), text.to_string());
+    }
+    if trimmed.starts_with("-----BEGIN PUBLIC KEY-----") {
+        return (Some("Public Key"), text.to_string());
+    }
+    if (key.ends_with(".json") || key == ".dockerconfigjson" || trimmed.starts_with('{'))
+        && !trimmed.is_empty()
+    {
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            if parsed.is_object() || parsed.is_array() {
+                if let Ok(pretty) = serde_json::to_string_pretty(&parsed) {
+                    return (Some("JSON"), pretty);
+                }
+            }
+        }
+    }
+    (None, text.to_string())
 }

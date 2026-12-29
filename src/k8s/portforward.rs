@@ -13,6 +13,7 @@ pub struct PortForwardEntry {
     pub id: String,
     pub context: String,
     pub namespace: String,
+    pub kind: String,
     pub name: String,
     pub local_port: u16,
     pub target_port: u16,
@@ -41,6 +42,15 @@ impl PortForwardManager {
         }
     }
 
+    pub fn stop_all(&self) -> usize {
+        let mut guard = self.inner.lock().unwrap();
+        let count = guard.len();
+        for (_, (_, handle)) in guard.drain() {
+            handle.abort();
+        }
+        count
+    }
+
     pub async fn start(
         &self,
         pool: &ClusterPool,
@@ -52,33 +62,8 @@ impl PortForwardManager {
         target_port: u16,
     ) -> Result<PortForwardEntry> {
         let client = pool.client_for(&context).await?;
-        let pod_name = if kind == "Service" {
-            let gvk = kube::core::GroupVersionKind::gvk("", "v1", "Service");
-            let mut ar = kube::api::ApiResource::from_gvk(&gvk);
-            ar.plural = "services".to_string();
-            let svc_api: Api<DynamicObject> = Api::namespaced_with(client.clone(), &namespace, &ar);
-            let svc = serde_json::to_value(svc_api.get(&name).await?)?;
-            let selector = svc
-                .pointer("/spec/selector")
-                .and_then(|v| v.as_object())
-                .map(|m| {
-                    m.iter()
-                        .filter_map(|(k, v)| Some(format!("{k}={}", v.as_str()?)))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow!("Service '{name}' has no pod selector"))?;
-            let pods_api: Api<Pod> = Api::namespaced(client.clone(), &namespace);
-            let list = pods_api.list(&ListParams::default().labels(&selector)).await?;
-            list.items
-                .into_iter()
-                .find(|p| p.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running"))
-                .and_then(|p| p.metadata.name)
-                .ok_or_else(|| anyhow!("No running pods found for Service '{name}'"))?
-        } else {
-            name.clone()
-        };
+        let (pod_name, resolved_pod_port) =
+            resolve_pod_and_port(&client, &namespace, &kind, &name, target_port).await?;
 
         let listener = TcpListener::bind(("127.0.0.1", local_port)).await?;
         let actual_local = listener.local_addr()?.port();
@@ -87,6 +72,7 @@ impl PortForwardManager {
             id: id.clone(),
             context: context.clone(),
             namespace: namespace.clone(),
+            kind: kind.clone(),
             name: name.clone(),
             local_port: actual_local,
             target_port,
@@ -101,8 +87,8 @@ impl PortForwardManager {
                 let pods = pods_api.clone();
                 let pn = pod_name.clone();
                 tokio::spawn(async move {
-                    if let Ok(mut pf) = pods.portforward(&pn, &[target_port]).await {
-                        if let Some(mut upstream) = pf.take_stream(target_port) {
+                    if let Ok(mut pf) = pods.portforward(&pn, &[resolved_pod_port]).await {
+                        if let Some(mut upstream) = pf.take_stream(resolved_pod_port) {
                             let _ = tokio::io::copy_bidirectional(&mut tcp, &mut upstream).await;
                         }
                         let _ = pf.join().await;
@@ -117,4 +103,87 @@ impl PortForwardManager {
             .insert(id, (entry.clone(), handle.abort_handle()));
         Ok(entry)
     }
+}
+
+async fn resolve_pod_and_port(
+    client: &kube::Client,
+    namespace: &str,
+    kind: &str,
+    name: &str,
+    target_port: u16,
+) -> Result<(String, u16)> {
+    if kind == "Pod" {
+        return Ok((name.to_string(), target_port));
+    }
+
+    let (group, version, plural, selector_ptr) = match kind {
+        "Service" => ("", "v1", "services", "/spec/selector"),
+        "Deployment" => ("apps", "v1", "deployments", "/spec/selector/matchLabels"),
+        "StatefulSet" => ("apps", "v1", "statefulsets", "/spec/selector/matchLabels"),
+        "DaemonSet" => ("apps", "v1", "daemonsets", "/spec/selector/matchLabels"),
+        "ReplicaSet" => ("apps", "v1", "replicasets", "/spec/selector/matchLabels"),
+        _ => return Ok((name.to_string(), target_port)),
+    };
+
+    let gvk = kube::core::GroupVersionKind::gvk(group, version, kind);
+    let mut ar = kube::api::ApiResource::from_gvk(&gvk);
+    ar.plural = plural.to_string();
+    let api: Api<DynamicObject> = Api::namespaced_with(client.clone(), namespace, &ar);
+    let obj = serde_json::to_value(api.get(name).await?)?;
+
+    let selector = obj
+        .pointer(selector_ptr)
+        .and_then(|v| v.as_object())
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| Some(format!("{k}={}", v.as_str()?)))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("{kind} '{name}' has no pod selector"))?;
+
+    let pods_api: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    let list = pods_api.list(&ListParams::default().labels(&selector)).await?;
+    let pod = list
+        .items
+        .into_iter()
+        .find(|p| p.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running"))
+        .ok_or_else(|| anyhow!("No running pods found for {kind} '{name}'"))?;
+    let pod_name = pod
+        .metadata
+        .name
+        .clone()
+        .ok_or_else(|| anyhow!("Matched pod has no name"))?;
+
+    let mut pod_port = target_port;
+    if kind == "Service" {
+        if let Some(ports) = obj.pointer("/spec/ports").and_then(|v| v.as_array()) {
+            if let Some(matched) = ports
+                .iter()
+                .find(|p| p.get("port").and_then(|v| v.as_u64()) == Some(target_port as u64))
+            {
+                if let Some(tp_num) = matched.get("targetPort").and_then(|v| v.as_u64()) {
+                    if tp_num > 0 && tp_num <= u16::MAX as u64 {
+                        pod_port = tp_num as u16;
+                    }
+                } else if let Some(tp_name) = matched.get("targetPort").and_then(|v| v.as_str()) {
+                    if let Some(spec) = pod.spec.as_ref() {
+                        'outer: for c in &spec.containers {
+                            if let Some(cports) = c.ports.as_ref() {
+                                for cp in cports {
+                                    if cp.name.as_deref() == Some(tp_name) && cp.container_port > 0 {
+                                        pod_port = cp.container_port as u16;
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((pod_name, pod_port))
 }

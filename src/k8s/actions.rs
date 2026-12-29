@@ -41,6 +41,34 @@ pub fn to_clean_yaml(raw: &Value, show_managed_fields: bool) -> Result<String> {
             meta.remove("managedFields");
         }
     }
+    if let Some(obj) = cloned.as_object() {
+        let mut mapping = serde_yaml::Mapping::new();
+        for key in ["apiVersion", "kind", "metadata"] {
+            if let Some(val) = obj.get(key) {
+                mapping.insert(
+                    serde_yaml::Value::String(key.to_string()),
+                    serde_yaml::to_value(val)?,
+                );
+            }
+        }
+        for (key, val) in obj {
+            if matches!(key.as_str(), "apiVersion" | "kind" | "metadata" | "status") {
+                continue;
+            }
+            mapping.insert(
+                serde_yaml::Value::String(key.clone()),
+                serde_yaml::to_value(val)?,
+            );
+        }
+        if let Some(val) = obj.get("status") {
+            mapping.insert(
+                serde_yaml::Value::String("status".to_string()),
+                serde_yaml::to_value(val)?,
+            );
+        }
+        return serde_yaml::to_string(&serde_yaml::Value::Mapping(mapping))
+            .context("Failed to serialize YAML");
+    }
     serde_yaml::to_string(&cloned).context("Failed to serialize YAML")
 }
 
@@ -393,6 +421,135 @@ pub async fn apply_yaml(pool: &ClusterPool, context: &str, yaml_text: &str) -> R
     Ok(applied)
 }
 
+fn prepare_replace_object(
+    spec: &ResourceSpec,
+    namespace: Option<&str>,
+    name: &str,
+    fallback_resource_version: Option<&str>,
+    yaml_text: &str,
+) -> Result<(DynamicObject, Option<String>, String)> {
+    let mut val: Value = serde_yaml::from_str(yaml_text).context("Invalid YAML syntax")?;
+    let obj_map = val
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("YAML root must be a mapping"))?;
+
+    let missing_av = obj_map
+        .get("apiVersion")
+        .and_then(|v| v.as_str())
+        .map(|s| s.is_empty())
+        .unwrap_or(true);
+    if missing_av {
+        obj_map.insert("apiVersion".to_string(), Value::String(spec.api_version()));
+    }
+    let missing_kind = obj_map
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .map(|s| s.is_empty())
+        .unwrap_or(true);
+    if missing_kind {
+        obj_map.insert("kind".to_string(), Value::String(spec.kind.clone()));
+    }
+
+    if !obj_map.get("metadata").is_some_and(|v| v.is_object()) {
+        obj_map.insert("metadata".to_string(), json!({}));
+    }
+    let meta = obj_map
+        .get_mut("metadata")
+        .and_then(|v| v.as_object_mut())
+        .ok_or_else(|| anyhow!("Invalid metadata in YAML document"))?;
+    meta.remove("managedFields");
+
+    let target_name = meta
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            meta.insert("name".to_string(), Value::String(name.to_string()));
+            name.to_string()
+        });
+    let target_ns = meta
+        .get("namespace")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| namespace.map(String::from));
+    if spec.namespaced {
+        if let Some(ref ns) = target_ns {
+            meta.entry("namespace")
+                .or_insert_with(|| Value::String(ns.clone()));
+        }
+    }
+    let missing_rv = meta
+        .get("resourceVersion")
+        .and_then(|v| v.as_str())
+        .map(|s| s.is_empty())
+        .unwrap_or(true);
+    if missing_rv {
+        if let Some(rv) = fallback_resource_version.filter(|s| !s.is_empty()) {
+            meta.insert("resourceVersion".to_string(), Value::String(rv.to_string()));
+        }
+    }
+
+    let dyn_obj: DynamicObject =
+        serde_json::from_value(val).context("Failed to deserialize Kubernetes object")?;
+    Ok((dyn_obj, target_ns, target_name))
+}
+
+/// Updates an existing resource directly via Kubernetes HTTP PUT (`replace`),
+/// matching `kubectl edit` so field edits and key deletions take effect cleanly.
+pub async fn replace_resource_yaml(
+    pool: &ClusterPool,
+    context: &str,
+    spec: &ResourceSpec,
+    namespace: Option<&str>,
+    name: &str,
+    fallback_resource_version: Option<&str>,
+    yaml_text: &str,
+) -> Result<String> {
+    let (dyn_obj, target_ns, target_name) =
+        prepare_replace_object(spec, namespace, name, fallback_resource_version, yaml_text)?;
+    let client = pool.client_for(context).await?;
+    let ar = spec.api_resource();
+    let api: Api<DynamicObject> = if spec.namespaced {
+        Api::namespaced_with(client, target_ns.as_deref().unwrap_or("default"), &ar)
+    } else {
+        Api::all_with(client, &ar)
+    };
+    api.replace(&target_name, &PostParams::default(), &dyn_obj)
+        .await?;
+    Ok(format!("{}/{target_name}", spec.kind))
+}
+
+/// Patches a single data entry on a Secret (auto Base64-encoded) or ConfigMap (plain text).
+pub async fn update_data_key(
+    pool: &ClusterPool,
+    context: &str,
+    spec: &ResourceSpec,
+    namespace: &str,
+    name: &str,
+    key: &str,
+    plaintext_value: &str,
+) -> Result<()> {
+    use base64::Engine as _;
+    let client = pool.client_for(context).await?;
+    let ar = spec.api_resource();
+    let api: Api<DynamicObject> = Api::namespaced_with(client, namespace, &ar);
+    let stored_value = if spec.kind == "Secret" {
+        base64::engine::general_purpose::STANDARD.encode(plaintext_value.as_bytes())
+    } else {
+        plaintext_value.to_string()
+    };
+    let patch = json!({
+        "data": {
+            key: stored_value
+        }
+    });
+    api.patch(name, &PatchParams::default(), &Patch::Merge(&patch))
+        .await?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn stream_pod_logs(
     pool: ClusterPool,
@@ -634,11 +791,41 @@ mod tests {
                 "name": "test",
                 "managedFields": [{ "manager": "kubectl" }]
             },
-            "data": { "k": "v" }
+            "data": { "k": "v" },
+            "status": { "phase": "Active" }
         });
         let clean = to_clean_yaml(&val, false).unwrap();
         assert!(!clean.contains("managedFields"));
+        // Verify canonical Kubernetes key order: apiVersion -> kind -> metadata -> data -> status
+        let av_idx = clean.find("apiVersion:").unwrap();
+        let kind_idx = clean.find("kind:").unwrap();
+        let meta_idx = clean.find("metadata:").unwrap();
+        let data_idx = clean.find("data:").unwrap();
+        let status_idx = clean.find("status:").unwrap();
+        assert!(av_idx < kind_idx && kind_idx < meta_idx && meta_idx < data_idx && data_idx < status_idx);
+
         let full = to_clean_yaml(&val, true).unwrap();
         assert!(full.contains("managedFields"));
+    }
+
+    #[test]
+    fn test_prepare_replace_object_fills_missing_type_meta_and_rv() {
+        let secret_spec = crate::k8s::resources::find_spec_by_path("v1/Secret", &[]).unwrap();
+        let yaml = "metadata:\n  name: fleet-api-secret\n  namespace: mint-fleet-prod\n  managedFields:\n    - manager: kubectl\ndata:\n  token: YWJj\ntype: Opaque\n";
+        let (obj, ns, name) = prepare_replace_object(
+            &secret_spec,
+            Some("mint-fleet-prod"),
+            "fleet-api-secret",
+            Some("12345"),
+            yaml,
+        )
+        .unwrap();
+        assert_eq!(name, "fleet-api-secret");
+        assert_eq!(ns.as_deref(), Some("mint-fleet-prod"));
+        let types = obj.types.as_ref().unwrap();
+        assert_eq!(types.api_version, "v1");
+        assert_eq!(types.kind, "Secret");
+        assert_eq!(obj.metadata.resource_version.as_deref(), Some("12345"));
+        assert!(obj.metadata.managed_fields.is_none());
     }
 }

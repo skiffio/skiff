@@ -992,7 +992,30 @@ pub struct ResourceItem {
 }
 
 impl ResourceItem {
-    pub fn from_json(context: &str, spec: &ResourceSpec, raw: Value) -> Self {
+    pub fn from_json(context: &str, spec: &ResourceSpec, mut raw: Value) -> Self {
+        if let Some(obj) = raw.as_object_mut() {
+            let (default_av, default_kind) = if spec.is_helm_virtual {
+                ("v1".to_string(), "Secret".to_string())
+            } else {
+                (spec.api_version(), spec.kind.clone())
+            };
+            let missing_av = obj
+                .get("apiVersion")
+                .and_then(|v| v.as_str())
+                .map(|s| s.is_empty())
+                .unwrap_or(true);
+            if missing_av {
+                obj.insert("apiVersion".to_string(), Value::String(default_av));
+            }
+            let missing_kind = obj
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(|s| s.is_empty())
+                .unwrap_or(true);
+            if missing_kind {
+                obj.insert("kind".to_string(), Value::String(default_kind));
+            }
+        }
         if spec.is_helm_virtual {
             if let Some(info) = decode_helm_release_secret(&raw) {
                 return Self::from_helm_secret(context, raw, info);
@@ -2632,5 +2655,32 @@ mod tests {
         assert_eq!(info.version, 3);
         assert_eq!(info.chart_version, "1.2.3");
         assert_eq!(info.status, "deployed");
+    }
+
+    #[test]
+    fn test_from_json_populates_missing_api_version_and_kind() {
+        let secret_spec = find_spec_by_path("v1/Secret", &[]).unwrap();
+        let item = ResourceItem::from_json(
+            "ctx",
+            &secret_spec,
+            json!({
+                "metadata": { "name": "fleet-api-secret", "namespace": "mint-fleet-prod" },
+                "data": { "k": "dg==" },
+                "type": "Opaque"
+            }),
+        );
+        assert_eq!(item.raw.get("apiVersion").and_then(|v| v.as_str()), Some("v1"));
+        assert_eq!(item.raw.get("kind").and_then(|v| v.as_str()), Some("Secret"));
+
+        let dep_spec = find_spec_by_path("apps/v1/Deployment", &[]).unwrap();
+        let dep = ResourceItem::from_json(
+            "ctx",
+            &dep_spec,
+            json!({
+                "metadata": { "name": "web", "namespace": "default" }
+            }),
+        );
+        assert_eq!(dep.raw.get("apiVersion").and_then(|v| v.as_str()), Some("apps/v1"));
+        assert_eq!(dep.raw.get("kind").and_then(|v| v.as_str()), Some("Deployment"));
     }
 }

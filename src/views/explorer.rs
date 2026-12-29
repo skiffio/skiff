@@ -32,8 +32,12 @@ pub enum SidebarAction {
     DuplicateTab,
     OpenPortForwards,
     OpenPortForwardUrl(u16),
+    CopyPortForwardUrl(u16),
     StopPortForward(String),
+    StopAllPortForwards,
     StartSavedPortForward(SavedPortForward),
+    StartAllSavedPortForwards,
+    RemoveSavedPortForward(String),
 }
 
 pub struct SidebarState {
@@ -587,17 +591,29 @@ pub fn render_explorer_shell(
 
     // Port Forwards section matching Aptakube's `Kw()`
     let active_ctx_set: HashSet<&str> = active_contexts.iter().map(String::as_str).collect();
-    let running_ids: HashSet<&str> = port_forwards.iter().map(|p| p.id.as_str()).collect();
+    let running_keys: HashSet<(&str, &str, &str, u16)> = port_forwards
+        .iter()
+        .map(|p| (p.context.as_str(), p.namespace.as_str(), p.name.as_str(), p.target_port))
+        .collect();
     let saved_for_ctx: Vec<&SavedPortForward> = prefs
         .saved_port_forwards
         .iter()
-        .filter(|s| !running_ids.contains(s.id.as_str()) && active_ctx_set.contains(s.context.as_str()))
+        .filter(|s| {
+            active_ctx_set.contains(s.context.as_str())
+                && !running_keys.contains(&(
+                    s.context.as_str(),
+                    s.namespace.as_str(),
+                    s.name.as_str(),
+                    s.target_port,
+                ))
+        })
         .collect();
     if !port_forwards.is_empty() || !saved_for_ctx.is_empty() {
         let pf_open = sidebar.expanded_groups.contains("Port Forwards");
         let oa_pf_tog = on_action.clone();
         let oa_pf_mgr = on_action.clone();
-        let plug_color = if !port_forwards.is_empty() {
+        let active_cnt = port_forwards.len();
+        let plug_color = if active_cnt > 0 {
             theme.success_icon
         } else {
             theme.icon_muted
@@ -624,6 +640,19 @@ pub fn render_explorer_shell(
                         .text_color(theme.text_subtle)
                         .child("Port Forwards"),
                 )
+                .when(active_cnt > 0, |el| {
+                    el.child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(0.5))
+                            .rounded(px(999.0))
+                            .bg(theme.success_bg_subtle)
+                            .text_size(px(10.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.success_text)
+                            .child(active_cnt.to_string()),
+                    )
+                })
                 .child(icon_svg(
                     if pf_open { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
                     11.0,
@@ -643,15 +672,16 @@ pub fn render_explorer_shell(
                 let port = pf.local_port;
                 let id_stop = pf.id.clone();
                 let oa_url = on_action.clone();
+                let oa_copy = on_action.clone();
                 let oa_stop = on_action.clone();
                 pf_list = pf_list.child(
                     div()
                         .id(("sb-pf-run", idx))
                         .flex()
                         .items_center()
-                        .gap(px(5.0))
+                        .gap(px(4.0))
                         .pl(px(8.0))
-                        .pr(px(4.0))
+                        .pr(px(3.0))
                         .py(px(4.0))
                         .rounded_r(px(5.0))
                         .hover(|s| s.bg(theme.bg_hover))
@@ -684,9 +714,22 @@ pub fn render_explorer_shell(
                                         .flex_shrink_0()
                                         .font_family(crate::theme::MONO_FONT)
                                         .text_size(px(11.0))
-                                        .text_color(theme.text_subtle)
+                                        .text_color(theme.brand_400)
                                         .child(format!(":{port}")),
                                 ),
+                        )
+                        .child(
+                            div()
+                                .id(("sb-pf-copy", idx))
+                                .p(px(3.0))
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(theme.bg_pressed))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |_, _, w, cx| {
+                                    cx.stop_propagation();
+                                    oa_copy(SidebarAction::CopyPortForwardUrl(port), w, cx);
+                                }))
+                                .child(icon_svg("icons/copy.svg", 10.5, theme.icon_muted)),
                         )
                         .child(
                             div()
@@ -705,15 +748,22 @@ pub fn render_explorer_shell(
             }
             for (idx, spf) in saved_for_ctx.iter().enumerate() {
                 let saved_clone = (*spf).clone();
+                let id_rem = spf.id.clone();
                 let oa_start = on_action.clone();
+                let oa_rem = on_action.clone();
+                let port_lbl = if spf.local_port == 0 {
+                    format!(":{}", spf.target_port)
+                } else {
+                    format!(":{}", spf.local_port)
+                };
                 pf_list = pf_list.child(
                     div()
                         .id(("sb-pf-saved", idx))
                         .flex()
                         .items_center()
-                        .gap(px(5.0))
+                        .gap(px(4.0))
                         .pl(px(8.0))
-                        .pr(px(4.0))
+                        .pr(px(3.0))
                         .py(px(4.0))
                         .rounded_r(px(5.0))
                         .hover(|s| s.bg(theme.bg_hover))
@@ -734,8 +784,8 @@ pub fn render_explorer_shell(
                                 .flex_shrink_0()
                                 .font_family(crate::theme::MONO_FONT)
                                 .text_size(px(11.0))
-                                .text_color(theme.text_subtle)
-                                .child(format!(":{}", spf.local_port)),
+                                .text_color(theme.text_placeholder)
+                                .child(port_lbl),
                         )
                         .child(
                             div()
@@ -749,23 +799,90 @@ pub fn render_explorer_shell(
                                     oa_start(SidebarAction::StartSavedPortForward(saved_clone.clone()), w, cx);
                                 }))
                                 .child(icon_svg("icons/play.svg", 10.0, theme.icon_default)),
+                        )
+                        .child(
+                            div()
+                                .id(("sb-pf-rem", idx))
+                                .p(px(3.0))
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(theme.danger_bg_subtle))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |_, _, w, cx| {
+                                    cx.stop_propagation();
+                                    oa_rem(SidebarAction::RemoveSavedPortForward(id_rem.clone()), w, cx);
+                                }))
+                                .child(icon_svg("icons/x.svg", 10.0, theme.icon_muted)),
                         ),
                 );
             }
+            let oa_start_all = on_action.clone();
+            let oa_stop_all = on_action.clone();
+            let has_stopped_saved = !saved_for_ctx.is_empty();
+            let has_active = !port_forwards.is_empty();
             pf_list = pf_list.child(
                 div()
-                    .id("sb-pf-manage")
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .pl(px(8.0))
-                    .py(px(4.5))
-                    .rounded_r(px(5.0))
-                    .hover(|s| s.bg(theme.bg_hover).text_color(theme.text_default))
-                    .cursor_pointer()
-                    .text_size(px(12.0))
-                    .text_color(theme.text_subtle)
-                    .on_click(cx.listener(move |_, _, w, cx| {
-                        oa_pf_mgr(SidebarAction::OpenPortForwards, w, cx);
-                    }))
-                    .child("Manage…"),
+                    .pr(px(4.0))
+                    .pt(px(3.0))
+                    .pb(px(2.0))
+                    .child(
+                        div()
+                            .id("sb-pf-manage")
+                            .px(px(4.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .hover(|s| s.bg(theme.bg_hover).text_color(theme.text_default))
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_subtle)
+                            .on_click(cx.listener(move |_, _, w, cx| {
+                                oa_pf_mgr(SidebarAction::OpenPortForwards, w, cx);
+                            }))
+                            .child("Manage…"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .when(has_stopped_saved, |el| {
+                                el.child(
+                                    div()
+                                        .id("sb-pf-start-all")
+                                        .px(px(5.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .hover(|s| s.bg(theme.bg_hover).text_color(theme.text_default))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.brand_400)
+                                        .on_click(cx.listener(move |_, _, w, cx| {
+                                            oa_start_all(SidebarAction::StartAllSavedPortForwards, w, cx);
+                                        }))
+                                        .child("Start All"),
+                                )
+                            })
+                            .when(has_active && port_forwards.len() > 1, |el| {
+                                el.child(
+                                    div()
+                                        .id("sb-pf-stop-all")
+                                        .px(px(5.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .hover(|s| s.bg(theme.danger_bg_subtle))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.danger_text)
+                                        .on_click(cx.listener(move |_, _, w, cx| {
+                                            oa_stop_all(SidebarAction::StopAllPortForwards, w, cx);
+                                        }))
+                                        .child("Stop All"),
+                                )
+                            }),
+                    ),
             );
             pf_grp = pf_grp.child(pf_list);
         }

@@ -2,7 +2,7 @@ use crate::k8s::contexts::{KubeContextInfo, discover_kubeconfig_paths};
 use crate::k8s::portforward::PortForwardEntry;
 use crate::k8s::resources::{CrdSpec, ResourceItem, ResourceSpec, nav_groups_with_crds, resource_aliases};
 use crate::preferences::{
-    InitialView, MetricsRefreshInterval, Preferences, StartupBehaviour, Workspace,
+    InitialView, MetricsRefreshInterval, Preferences, SavedPortForward, StartupBehaviour, Workspace,
 };
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::ui::code_editor::CodeEditor;
@@ -15,7 +15,7 @@ use crate::views::types::{
     ActiveModal, DeleteTarget, DetailSubTab, PendingConfirmAction, SettingsTab, YAML_TEMPLATES,
     spec_icon,
 };
-use gpui::{Animation, AnimationExt, ClipboardItem, Context, Entity, div, ease_out_quint, prelude::*, px};
+use gpui::{Animation, AnimationExt, Context, Entity, div, ease_out_quint, prelude::*, px};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -38,8 +38,14 @@ pub enum ModalAction {
     OpenSettings,
     OpenShortcuts,
     ApplyCreateYaml { context: String, yaml: String },
-    StartPortForward { context: String, namespace: String, kind: String, name: String, local_port: u16, target_port: u16 },
+    StartPortForward { context: String, namespace: String, kind: String, name: String, local_port: u16, target_port: u16, save: bool },
     StopPortForward(String),
+    StopAllPortForwards,
+    CopyPortForwardUrl(u16),
+    ToggleSavePortForward(PortForwardEntry),
+    StartSavedPortForward(SavedPortForward),
+    StartAllSavedPortForwards,
+    RemoveSavedPortForward(String),
     ConfirmScale { context: String, namespace: String, spec: ResourceSpec, name: String, replicas: i32 },
     ConfirmAction(PendingConfirmAction),
     ConfirmDelete(Vec<DeleteTarget>),
@@ -81,6 +87,7 @@ pub struct ModalState {
     pub create_editor: Entity<CodeEditor>,
     pub pf_local_input: Entity<TextInput>,
     pub pf_target_input: Entity<TextInput>,
+    pub pf_save_on_start: bool,
     pub ws_name_input: Entity<TextInput>,
     pub ctx_alias_input: Entity<TextInput>,
     pub ctx_tags_input: Entity<TextInput>,
@@ -106,8 +113,9 @@ impl ModalState {
                 ed.borderless = true;
                 ed
             }),
-            pf_local_input: cx.new(|cx| TextInput::new("Auto (0)", theme, cx)),
-            pf_target_input: cx.new(|cx| TextInput::new("80", theme, cx)),
+            pf_local_input: cx.new(|cx| TextInput::new("Random (auto)", theme, cx).with_text_size(13.0)),
+            pf_target_input: cx.new(|cx| TextInput::new("80", theme, cx).with_text_size(13.0)),
+            pf_save_on_start: true,
             ws_name_input: cx.new(|cx| TextInput::new("Workspace name…", theme, cx)),
             ctx_alias_input: cx.new(|cx| TextInput::new("Display alias (optional)…", theme, cx)),
             ctx_tags_input: cx.new(|cx| TextInput::new("prod, us-east, team-a", theme, cx)),
@@ -159,7 +167,7 @@ pub fn render_modal_overlay(
     let card_w = match modal {
         ActiveModal::Settings(_) => 820.0,
         ActiveModal::CreateResource { .. } => 780.0,
-        ActiveModal::PortForwards { .. } => 620.0,
+        ActiveModal::PortForwards { .. } => 680.0,
         ActiveModal::CommandPalette => 576.0,
         ActiveModal::Shortcuts | ActiveModal::Update => 560.0,
         _ => 480.0,
@@ -183,7 +191,7 @@ pub fn render_modal_overlay(
             render_create_resource(state, target_context, selected_template, active_contexts, theme, on_action.clone(), cx).into_any_element()
         }
         ActiveModal::PortForwards { prefill_ctx, prefill_ns, prefill_kind, prefill_name, prefill_port } => {
-            render_port_forwards(state, port_forwards, prefill_ctx, prefill_ns, prefill_kind, prefill_name, prefill_port, theme, on_action.clone(), cx).into_any_element()
+            render_port_forwards(state, prefs, port_forwards, prefill_ctx, prefill_ns, prefill_kind, prefill_name, prefill_port, theme, on_action.clone(), cx).into_any_element()
         }
         ActiveModal::Scale { context, namespace, spec, name, .. } => {
             render_scale_modal(state, prefs, context, namespace, spec, name, theme, on_action.clone(), cx).into_any_element()
@@ -701,8 +709,10 @@ fn render_create_resource(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_port_forwards(
     state: &ModalState,
+    prefs: &Preferences,
     port_forwards: &[PortForwardEntry],
     prefill_ctx: &str,
     prefill_ns: &str,
@@ -715,92 +725,245 @@ fn render_port_forwards(
 ) -> impl IntoElement {
     let oa_close = on_action.clone();
     let oa_start = on_action.clone();
+    let oa_stop_all = on_action.clone();
+    let oa_start_all = on_action.clone();
     let pctx = prefill_ctx.to_string();
     let pns = prefill_ns.to_string();
     let pkind = prefill_kind.to_string();
     let pname = prefill_name.to_string();
+    let save_on_start = state.pf_save_on_start;
 
-    let mut list = div().w_full().flex().flex_col().gap(px(6.0));
-    if port_forwards.is_empty() {
-        list = list.child(div().py(px(18.0)).text_size(px(12.0)).text_color(theme.text_subtle).child("No active port forwards."));
-    } else {
-        for (i, pf) in port_forwards.iter().enumerate() {
-            let url = format!("http://127.0.0.1:{}", pf.local_port);
-            let url_open = url.clone();
-            let url_copy = url.clone();
-            let id_stop = pf.id.clone();
-            let oa_stop = on_action.clone();
-            list = list.child(
-                div()
-                    .id(("pf-row", i))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(12.0))
-                    .py(px(9.0))
-                    .rounded(px(7.0))
-                    .bg(theme.bg_default)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .child(
-                        div().flex().items_center().gap(px(8.0))
-                            .child(status_dot(crate::k8s::resources::StatusSeverity::Healthy, 7.0, theme))
-                            .child(div().font_family(crate::theme::MONO_FONT).text_size(px(12.0)).text_color(theme.text_strong).child(format!("localhost:{} → :{}", pf.local_port, pf.target_port)))
-                            .child(div().text_size(px(11.5)).text_color(theme.text_subtle).child(format!("{} / {}/{}", pf.context, pf.namespace, pf.name))),
-                    )
-                    .child(
-                        div().flex().items_center().gap(px(4.0))
-                            .child(
-                                btn_ghost(gpui::SharedString::from(format!("pf-open-{i}")), theme)
-                                    .on_click(move |_, _, _| { let _ = open::that(&url_open); })
-                                    .child(icon_svg("icons/external-link.svg", 13.0, theme.icon_muted)),
-                            )
-                            .child(
-                                btn_ghost(gpui::SharedString::from(format!("pf-copy-{i}")), theme)
-                                    .on_click(move |_, _, cx| { cx.write_to_clipboard(ClipboardItem::new_string(url_copy.clone())); })
-                                    .child(icon_svg("icons/copy.svg", 13.0, theme.icon_muted)),
-                            )
-                            .child(
-                                btn_danger(gpui::SharedString::from(format!("pf-stop-{i}")), "Stop", theme)
-                                    .h(px(26.0))
-                                    .px(px(8.0))
-                                    .text_size(px(12.0))
-                                    .on_click(cx.listener(move |_, _, w, cx| oa_stop(ModalAction::StopPortForward(id_stop.clone()), w, cx))),
-                            ),
-                    ),
-            );
-        }
-    }
+    let running_keys: std::collections::HashSet<(&str, &str, &str, u16)> = port_forwards
+        .iter()
+        .map(|p| (p.context.as_str(), p.namespace.as_str(), p.name.as_str(), p.target_port))
+        .collect();
+    let saved_keys: std::collections::HashSet<(&str, &str, &str, u16)> = prefs
+        .saved_port_forwards
+        .iter()
+        .map(|s| (s.context.as_str(), s.namespace.as_str(), s.name.as_str(), s.target_port))
+        .collect();
+    let stopped_saved: Vec<&SavedPortForward> = prefs
+        .saved_port_forwards
+        .iter()
+        .filter(|s| {
+            !running_keys.contains(&(
+                s.context.as_str(),
+                s.namespace.as_str(),
+                s.name.as_str(),
+                s.target_port,
+            ))
+        })
+        .collect();
 
     let show_form = !prefill_name.is_empty();
+    let mut body = div().w_full().flex().flex_col().gap(px(16.0));
 
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(14.0))
-        .p(px(16.0))
-        .child(modal_header("Port Forwards", "Local tunnels into cluster pods and services", theme, oa_close, cx))
-        .when(show_form, |el| {
-            el.child(
-                div()
-                    .p(px(12.0))
-                    .rounded(px(7.0))
-                    .bg(theme.bg_default)
-                    .border_1()
-                    .border_color(theme.border_default)
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::MEDIUM).text_color(theme.text_default).child(format!("New forward: {prefill_kind}/{prefill_name} ({prefill_ns})")))
-                    .child(
-                        div().flex().items_center().gap(px(8.0))
-                            .child(div().flex_1().px(px(8.0)).h(px(28.0)).flex().items_center().rounded(px(5.0)).bg(theme.bg_card).border_1().border_color(theme.border_default).child(state.pf_local_input.clone()))
-                            .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child("→"))
-                            .child(div().w(px(90.0)).px(px(8.0)).h(px(28.0)).flex().items_center().rounded(px(5.0)).bg(theme.bg_card).border_1().border_color(theme.border_default).child(state.pf_target_input.clone()))
-                            .child(
-                                btn_primary("pf-start", "Start", theme).h(px(28.0)).on_click(cx.listener(move |this, _, w, cx| {
-                                    let lp: u16 = this.modal_state.pf_local_input.read(cx).value().trim().parse().unwrap_or(0);
-                                    let tp: u16 = this.modal_state.pf_target_input.read(cx).value().trim().parse().unwrap_or(80);
+    // 1. New Port Forward Form (Aptakube labeled 2-column port config + Save toggle)
+    if show_form {
+        let ctx_color = prefs.contexts.get(prefill_ctx).and_then(|c| c.color);
+        body = body.child(
+            div()
+                .p(px(14.0))
+                .rounded(px(8.0))
+                .bg(theme.bg_default)
+                .border_1()
+                .border_color(theme.border_default)
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .pb(px(10.0))
+                        .border_b_1()
+                        .border_color(theme.border_subtle)
+                        .child(context_pill(prefill_ctx, ctx_color, theme))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(theme.bg_muted)
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child(prefill_kind.to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .font_family(crate::theme::MONO_FONT)
+                                .text_size(px(12.5))
+                                .text_color(theme.text_strong)
+                                .child(format!("{prefill_ns} / {prefill_name}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_end()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.text_default)
+                                                .child("Local Port"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_placeholder)
+                                                .child("Empty = random"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .px(px(9.0))
+                                        .h(px(32.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.bg_card)
+                                        .border_1()
+                                        .border_color(theme.border_default)
+                                        .font_family(crate::theme::MONO_FONT)
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(theme.text_placeholder)
+                                                .child("localhost:"),
+                                        )
+                                        .child(div().flex_1().min_w_0().child(state.pf_local_input.clone())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .h(px(32.0))
+                                .flex()
+                                .items_center()
+                                .text_size(px(14.0))
+                                .text_color(theme.text_placeholder)
+                                .child("→"),
+                        )
+                        .child(
+                            div()
+                                .w(px(150.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text_default)
+                                        .child("Target Port"),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .px(px(9.0))
+                                        .h(px(32.0))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(6.0))
+                                        .bg(theme.bg_card)
+                                        .border_1()
+                                        .border_color(theme.border_default)
+                                        .font_family(crate::theme::MONO_FONT)
+                                        .child(div().flex_1().min_w_0().child(state.pf_target_input.clone())),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .pt(px(2.0))
+                        .child(
+                            div()
+                                .id("pf-save-toggle")
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.modal_state.pf_save_on_start = !this.modal_state.pf_save_on_start;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .size(px(14.0))
+                                        .rounded(px(3.5))
+                                        .border_1()
+                                        .border_color(if save_on_start {
+                                            theme.brand_500
+                                        } else {
+                                            theme.border_strong
+                                        })
+                                        .bg(if save_on_start {
+                                            theme.brand_600
+                                        } else {
+                                            theme.bg_card
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(save_on_start, |e| {
+                                            e.child(icon_svg("icons/check.svg", 10.0, theme.text_on_color))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_muted)
+                                        .child("Save port forward for quick restart"),
+                                ),
+                        )
+                        .child(
+                            btn_primary("pf-start", "", theme)
+                                .h(px(30.0))
+                                .px(px(12.0))
+                                .gap(px(6.0))
+                                .text_size(px(12.5))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    let lp: u16 = this
+                                        .modal_state
+                                        .pf_local_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .parse()
+                                        .unwrap_or(0);
+                                    let tp: u16 = this
+                                        .modal_state
+                                        .pf_target_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .parse()
+                                        .unwrap_or(80);
+                                    let save = this.modal_state.pf_save_on_start;
                                     oa_start(
                                         ModalAction::StartPortForward {
                                             context: pctx.clone(),
@@ -809,21 +972,450 @@ fn render_port_forwards(
                                             name: pname.clone(),
                                             local_port: lp,
                                             target_port: tp,
+                                            save,
                                         },
                                         w,
                                         cx,
                                     );
-                                })),
+                                }))
+                                .child(icon_svg("icons/play.svg", 12.0, theme.text_on_color))
+                                .child("Start Port Forward"),
+                        ),
+                ),
+        );
+    }
+
+    // 2. Active Port Forwards Table (Aptakube borderless divided rows)
+    if !port_forwards.is_empty() {
+        let mut active_tbl = div().w_full().flex().flex_col();
+        for (i, pf) in port_forwards.iter().enumerate() {
+            let url_open = format!("http://localhost:{}", pf.local_port);
+            let local_port = pf.local_port;
+            let id_stop = pf.id.clone();
+            let pf_save = pf.clone();
+            let is_saved = saved_keys.contains(&(
+                pf.context.as_str(),
+                pf.namespace.as_str(),
+                pf.name.as_str(),
+                pf.target_port,
+            ));
+            let ctx_color = prefs.contexts.get(&pf.context).and_then(|c| c.color);
+            let oa_copy = on_action.clone();
+            let oa_save = on_action.clone();
+            let oa_stop = on_action.clone();
+            let url_click = url_open.clone();
+
+            active_tbl = active_tbl.child(
+                div()
+                    .id(("pf-row", i))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .px(px(6.0))
+                    .py(px(9.0))
+                    .border_b_1()
+                    .border_color(theme.border_subtle)
+                    .hover(|s| s.bg(theme.bg_hover))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(status_dot(crate::k8s::resources::StatusSeverity::Healthy, 7.0, theme))
+                                    .child(
+                                        div()
+                                            .id(("pf-addr", i))
+                                            .font_family(crate::theme::MONO_FONT)
+                                            .text_size(px(12.5))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.brand_400)
+                                            .hover(|s| s.underline())
+                                            .cursor_pointer()
+                                            .on_click(move |_, _, _| {
+                                                let _ = open::that(&url_click);
+                                            })
+                                            .child(format!("localhost:{}", pf.local_port)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(crate::theme::MONO_FONT)
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_subtle)
+                                            .child(format!("→ :{}", pf.target_port)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .pl(px(14.0))
+                                    .child(context_pill(&pf.context, ctx_color, theme))
+                                    .child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(0.5))
+                                            .rounded(px(4.0))
+                                            .bg(theme.bg_muted)
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_subtle)
+                                            .child(pf.kind.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_muted)
+                                            .child(format!("{}/{}", pf.namespace, pf.name)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .flex_shrink_0()
+                            .child(
+                                btn_ghost(gpui::SharedString::from(format!("pf-open-{i}")), theme)
+                                    .size(px(26.0))
+                                    .p_0()
+                                    .on_click(move |_, _, _| {
+                                        let _ = open::that(&url_open);
+                                    })
+                                    .child(icon_svg("icons/external-link.svg", 13.0, theme.icon_muted)),
+                            )
+                            .child(
+                                btn_ghost(gpui::SharedString::from(format!("pf-copy-{i}")), theme)
+                                    .size(px(26.0))
+                                    .p_0()
+                                    .on_click(cx.listener(move |_, _, w, cx| {
+                                        oa_copy(ModalAction::CopyPortForwardUrl(local_port), w, cx);
+                                    }))
+                                    .child(icon_svg("icons/copy.svg", 13.0, theme.icon_muted)),
+                            )
+                            .child(
+                                btn_ghost(gpui::SharedString::from(format!("pf-star-{i}")), theme)
+                                    .size(px(26.0))
+                                    .p_0()
+                                    .on_click(cx.listener(move |_, _, w, cx| {
+                                        oa_save(ModalAction::ToggleSavePortForward(pf_save.clone()), w, cx);
+                                    }))
+                                    .child(icon_svg(
+                                        "icons/star.svg",
+                                        13.0,
+                                        if is_saved { theme.warning_icon } else { theme.icon_muted },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id(gpui::SharedString::from(format!("pf-stop-{i}")))
+                                    .size(px(26.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.danger_bg_subtle))
+                                    .on_click(cx.listener(move |_, _, w, cx| {
+                                        oa_stop(ModalAction::StopPortForward(id_stop.clone()), w, cx);
+                                    }))
+                                    .child(icon_svg("icons/square.svg", 12.0, theme.danger_icon)),
                             ),
                     ),
-            )
-        })
+            );
+        }
+
+        body = body.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .pb(px(6.0))
+                        .border_b_1()
+                        .border_color(theme.border_default)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text_strong)
+                                        .child("Active"),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(0.5))
+                                        .rounded(px(999.0))
+                                        .bg(theme.success_bg_subtle)
+                                        .text_size(px(11.0))
+                                        .text_color(theme.success_text)
+                                        .child(port_forwards.len().to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("pf-stop-all")
+                                .h(px(25.0))
+                                .px(px(8.0))
+                                .rounded(px(6.0))
+                                .bg(theme.bg_default)
+                                .border_1()
+                                .border_color(theme.border_default)
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .hover(|s| s.bg(theme.danger_bg_subtle).border_color(theme.danger_border_subtle))
+                                .on_click(cx.listener(move |_, _, w, cx| {
+                                    oa_stop_all(ModalAction::StopAllPortForwards, w, cx);
+                                }))
+                                .child(icon_svg("icons/square.svg", 10.5, theme.danger_icon))
+                                .child(div().text_color(theme.danger_text).child("Stop All")),
+                        ),
+                )
+                .child(active_tbl),
+        );
+    }
+
+    // 3. Saved Port Forwards Table (Aptakube Saved + Start All)
+    if !stopped_saved.is_empty() {
+        let mut saved_tbl = div().w_full().flex().flex_col();
+        for (i, spf) in stopped_saved.iter().enumerate() {
+            let spf_start = (*spf).clone();
+            let id_rem = spf.id.clone();
+            let oa_st = on_action.clone();
+            let oa_rem = on_action.clone();
+            let ctx_color = prefs.contexts.get(&spf.context).and_then(|c| c.color);
+            let local_label = if spf.local_port == 0 {
+                "localhost:auto".to_string()
+            } else {
+                format!("localhost:{}", spf.local_port)
+            };
+
+            saved_tbl = saved_tbl.child(
+                div()
+                    .id(("pf-saved-row", i))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .px(px(6.0))
+                    .py(px(9.0))
+                    .border_b_1()
+                    .border_color(theme.border_subtle)
+                    .hover(|s| s.bg(theme.bg_hover))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(icon_svg("icons/plug.svg", 12.0, theme.icon_muted))
+                                    .child(
+                                        div()
+                                            .font_family(crate::theme::MONO_FONT)
+                                            .text_size(px(12.5))
+                                            .text_color(theme.text_default)
+                                            .child(local_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(crate::theme::MONO_FONT)
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_subtle)
+                                            .child(format!("→ :{}", spf.target_port)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .pl(px(19.0))
+                                    .child(context_pill(&spf.context, ctx_color, theme))
+                                    .child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(0.5))
+                                            .rounded(px(4.0))
+                                            .bg(theme.bg_muted)
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_subtle)
+                                            .child(spf.kind.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_muted)
+                                            .child(format!("{}/{}", spf.namespace, spf.name)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .flex_shrink_0()
+                            .child(
+                                btn_outline(gpui::SharedString::from(format!("pf-sv-start-{i}")), "", theme)
+                                    .h(px(26.0))
+                                    .px(px(8.0))
+                                    .gap(px(5.0))
+                                    .text_size(px(12.0))
+                                    .on_click(cx.listener(move |_, _, w, cx| {
+                                        oa_st(ModalAction::StartSavedPortForward(spf_start.clone()), w, cx);
+                                    }))
+                                    .child(icon_svg("icons/play.svg", 11.0, theme.icon_default))
+                                    .child("Start"),
+                            )
+                            .child(
+                                div()
+                                    .id(gpui::SharedString::from(format!("pf-sv-del-{i}")))
+                                    .size(px(26.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.danger_bg_subtle))
+                                    .on_click(cx.listener(move |_, _, w, cx| {
+                                        oa_rem(ModalAction::RemoveSavedPortForward(id_rem.clone()), w, cx);
+                                    }))
+                                    .child(icon_svg("icons/trash.svg", 12.5, theme.icon_muted)),
+                            ),
+                    ),
+            );
+        }
+
+        body = body.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .pb(px(6.0))
+                        .border_b_1()
+                        .border_color(theme.border_default)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text_strong)
+                                        .child("Saved"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_subtle)
+                                        .child(format!("({})", stopped_saved.len())),
+                                ),
+                        )
+                        .child(
+                            btn_outline("pf-start-all", "", theme)
+                                .h(px(25.0))
+                                .px(px(8.0))
+                                .gap(px(5.0))
+                                .text_size(px(11.5))
+                                .on_click(cx.listener(move |_, _, w, cx| {
+                                    oa_start_all(ModalAction::StartAllSavedPortForwards, w, cx);
+                                }))
+                                .child(icon_svg("icons/play.svg", 10.5, theme.brand_400))
+                                .child(div().text_color(theme.brand_400).child("Start All")),
+                        ),
+                )
+                .child(saved_tbl),
+        );
+    }
+
+    if !show_form && port_forwards.is_empty() && stopped_saved.is_empty() {
+        body = body.child(
+            div()
+                .py(px(32.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(8.0))
+                .child(icon_svg("icons/plug.svg", 24.0, theme.icon_muted))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text_default)
+                        .child("No port forwards"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_subtle)
+                        .child("Start a port forward from any Pod, Service, or Workload."),
+                ),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .p(px(16.0))
+        .child(modal_header(
+            "Port Forwards",
+            "Forward local ports to cluster pods, services, and workloads",
+            theme,
+            oa_close,
+            cx,
+        ))
         .child(
             div()
                 .id("pf-list")
-                .max_h(px(280.0))
+                .max_h(px(460.0))
                 .overflow_y_scroll()
-                .child(list),
+                .child(body),
         )
 }
 

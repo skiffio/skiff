@@ -176,10 +176,16 @@ impl SkiffApp {
                     TextInputEvent::Changed(_) => {}
                 }
             }),
-            cx.subscribe(&modal_state.pf_local_input, |this, _, ev: &TextInputEvent, cx| {
-                if matches!(ev, TextInputEvent::Escaped) {
-                    this.active_modal = None;
-                    cx.notify();
+            cx.subscribe_in(&modal_state.pf_local_input, window, |this, _, ev: &TextInputEvent, window, cx| {
+                match ev {
+                    TextInputEvent::Escaped => {
+                        this.active_modal = None;
+                        cx.notify();
+                    }
+                    TextInputEvent::Submitted(_) => {
+                        this.submit_prefilled_port_forward(window, cx);
+                    }
+                    TextInputEvent::Changed(_) => {}
                 }
             }),
             cx.subscribe(&modal_state.log_font_family_input, |this, _, ev: &TextInputEvent, cx| {
@@ -211,16 +217,32 @@ impl SkiffApp {
                     }
                 }
             }),
-            cx.subscribe(&modal_state.pf_target_input, |this, _, ev: &TextInputEvent, cx| {
-                if matches!(ev, TextInputEvent::Escaped) {
-                    this.active_modal = None;
-                    cx.notify();
+            cx.subscribe_in(&modal_state.pf_target_input, window, |this, _, ev: &TextInputEvent, window, cx| {
+                match ev {
+                    TextInputEvent::Escaped => {
+                        this.active_modal = None;
+                        cx.notify();
+                    }
+                    TextInputEvent::Submitted(_) => {
+                        this.submit_prefilled_port_forward(window, cx);
+                    }
+                    TextInputEvent::Changed(_) => {}
                 }
             }),
             cx.subscribe(&terminal_dock, |this, _, ev: &TerminalDockEvent, cx| {
                 match ev {
                     TerminalDockEvent::OpenUpdateModal => {
                         this.active_modal = Some(ActiveModal::Update);
+                        cx.notify();
+                    }
+                    TerminalDockEvent::OpenPortForwards => {
+                        this.active_modal = Some(ActiveModal::PortForwards {
+                            prefill_ctx: String::new(),
+                            prefill_ns: String::new(),
+                            prefill_kind: String::new(),
+                            prefill_name: String::new(),
+                            prefill_port: String::new(),
+                        });
                         cx.notify();
                     }
                 }
@@ -1281,25 +1303,100 @@ impl SkiffApp {
             SidebarAction::OpenPortForwardUrl(port) => {
                 let _ = open::that(format!("http://localhost:{port}"));
             }
+            SidebarAction::CopyPortForwardUrl(port) => {
+                let url = format!("http://localhost:{port}");
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
+                self.toast(ToastKind::Success, format!("Copied {url}"), None, cx);
+            }
             SidebarAction::StopPortForward(id) => {
                 self.port_forwards.stop(&id);
                 self.toast(ToastKind::Info, "Port forward stopped", None, cx);
+                cx.notify();
+            }
+            SidebarAction::StopAllPortForwards => {
+                self.handle_modal_action(ModalAction::StopAllPortForwards, window, cx);
             }
             SidebarAction::StartSavedPortForward(spf) => {
-                self.handle_modal_action(
-                    ModalAction::StartPortForward {
-                        context: spf.context,
-                        namespace: spf.namespace,
-                        kind: spf.kind,
-                        name: spf.name,
-                        local_port: spf.local_port,
-                        target_port: spf.target_port,
-                    },
-                    window,
-                    cx,
-                );
+                self.handle_modal_action(ModalAction::StartSavedPortForward(spf), window, cx);
+            }
+            SidebarAction::StartAllSavedPortForwards => {
+                self.handle_modal_action(ModalAction::StartAllSavedPortForwards, window, cx);
+            }
+            SidebarAction::RemoveSavedPortForward(id) => {
+                self.handle_modal_action(ModalAction::RemoveSavedPortForward(id), window, cx);
             }
         }
+    }
+
+    fn upsert_saved_port_forward(&mut self, entry: &crate::k8s::portforward::PortForwardEntry) {
+        if let Some(existing) = self.prefs.saved_port_forwards.iter_mut().find(|s| {
+            s.context == entry.context
+                && s.namespace == entry.namespace
+                && s.name == entry.name
+                && s.target_port == entry.target_port
+        }) {
+            existing.kind = entry.kind.clone();
+            existing.local_port = entry.local_port;
+        } else {
+            self.prefs
+                .saved_port_forwards
+                .push(crate::preferences::SavedPortForward {
+                    id: entry.id.clone(),
+                    context: entry.context.clone(),
+                    namespace: entry.namespace.clone(),
+                    kind: entry.kind.clone(),
+                    name: entry.name.clone(),
+                    local_port: entry.local_port,
+                    target_port: entry.target_port,
+                });
+        }
+        self.prefs.save();
+    }
+
+    fn submit_prefilled_port_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ActiveModal::PortForwards {
+            prefill_ctx,
+            prefill_ns,
+            prefill_kind,
+            prefill_name,
+            ..
+        }) = self.active_modal.clone()
+        else {
+            return;
+        };
+        if prefill_name.is_empty() {
+            return;
+        }
+        let local_port: u16 = self
+            .modal_state
+            .pf_local_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        let target_port: u16 = self
+            .modal_state
+            .pf_target_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse()
+            .unwrap_or(80);
+        let save = self.modal_state.pf_save_on_start;
+        self.handle_modal_action(
+            ModalAction::StartPortForward {
+                context: prefill_ctx,
+                namespace: prefill_ns,
+                kind: prefill_kind,
+                name: prefill_name,
+                local_port,
+                target_port,
+                save,
+            },
+            window,
+            cx,
+        );
     }
 
     fn handle_modal_action(&mut self, action: ModalAction, window: &mut Window, cx: &mut Context<Self>) {
@@ -1443,7 +1540,7 @@ impl SkiffApp {
                 })
                 .detach();
             }
-            ModalAction::StartPortForward { context, namespace, kind, name, local_port, target_port } => {
+            ModalAction::StartPortForward { context, namespace, kind, name, local_port, target_port, save } => {
                 let mgr = self.port_forwards.clone();
                 let pool = self.pool.clone();
                 let (tx, rx) = async_channel::bounded(1);
@@ -1454,6 +1551,19 @@ impl SkiffApp {
                     if let Ok(res) = rx.recv().await {
                         let _ = this.update(cx, |this, cx| match res {
                             Ok(entry) => {
+                                if save {
+                                    this.upsert_saved_port_forward(&entry);
+                                }
+                                this.sidebar.expanded_groups.insert("Port Forwards".to_string());
+                                if matches!(this.active_modal, Some(ActiveModal::PortForwards { .. })) {
+                                    this.active_modal = Some(ActiveModal::PortForwards {
+                                        prefill_ctx: String::new(),
+                                        prefill_ns: String::new(),
+                                        prefill_kind: String::new(),
+                                        prefill_name: String::new(),
+                                        prefill_port: String::new(),
+                                    });
+                                }
                                 this.toast(ToastKind::Success, format!("Forwarding localhost:{} → :{}", entry.local_port, entry.target_port), None, cx);
                                 cx.notify();
                             }
@@ -1466,6 +1576,84 @@ impl SkiffApp {
             ModalAction::StopPortForward(id) => {
                 self.port_forwards.stop(&id);
                 self.toast(ToastKind::Info, "Port forward stopped", None, cx);
+                cx.notify();
+            }
+            ModalAction::StopAllPortForwards => {
+                let count = self.port_forwards.stop_all();
+                if count > 0 {
+                    self.toast(ToastKind::Info, format!("Stopped {count} port forward{}", if count == 1 { "" } else { "s" }), None, cx);
+                }
+                cx.notify();
+            }
+            ModalAction::CopyPortForwardUrl(port) => {
+                let url = format!("http://localhost:{port}");
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
+                self.toast(ToastKind::Success, format!("Copied {url}"), None, cx);
+            }
+            ModalAction::ToggleSavePortForward(entry) => {
+                let existing_idx = self.prefs.saved_port_forwards.iter().position(|s| {
+                    s.context == entry.context
+                        && s.namespace == entry.namespace
+                        && s.name == entry.name
+                        && s.target_port == entry.target_port
+                });
+                if let Some(idx) = existing_idx {
+                    self.prefs.saved_port_forwards.remove(idx);
+                    self.prefs.save();
+                    self.toast(ToastKind::Info, "Removed from saved port forwards", None, cx);
+                } else {
+                    self.upsert_saved_port_forward(&entry);
+                    self.toast(ToastKind::Success, "Saved port forward", None, cx);
+                }
+                cx.notify();
+            }
+            ModalAction::StartSavedPortForward(spf) => {
+                self.handle_modal_action(
+                    ModalAction::StartPortForward {
+                        context: spf.context,
+                        namespace: spf.namespace,
+                        kind: spf.kind,
+                        name: spf.name,
+                        local_port: spf.local_port,
+                        target_port: spf.target_port,
+                        save: false,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            ModalAction::StartAllSavedPortForwards => {
+                let running_keys: std::collections::HashSet<(String, String, String, u16)> = self
+                    .port_forwards
+                    .list()
+                    .into_iter()
+                    .map(|p| (p.context, p.namespace, p.name, p.target_port))
+                    .collect();
+                let to_start: Vec<crate::preferences::SavedPortForward> = self
+                    .prefs
+                    .saved_port_forwards
+                    .iter()
+                    .filter(|s| {
+                        !running_keys.contains(&(
+                            s.context.clone(),
+                            s.namespace.clone(),
+                            s.name.clone(),
+                            s.target_port,
+                        ))
+                    })
+                    .cloned()
+                    .collect();
+                for spf in to_start {
+                    self.handle_modal_action(ModalAction::StartSavedPortForward(spf), window, cx);
+                }
+            }
+            ModalAction::RemoveSavedPortForward(id) => {
+                let before = self.prefs.saved_port_forwards.len();
+                self.prefs.saved_port_forwards.retain(|s| s.id != id);
+                if self.prefs.saved_port_forwards.len() != before {
+                    self.prefs.save();
+                    self.toast(ToastKind::Info, "Removed saved port forward", None, cx);
+                }
                 cx.notify();
             }
             ModalAction::ConfirmScale { context, namespace, spec, name, replicas } => {
@@ -2018,16 +2206,18 @@ impl SkiffApp {
                                     }
                                     cx.notify();
                                 }
-                                ListAction::OpenPortForward { context, namespace, kind, name } => {
-                                    app.modal_state.pf_target_input.update(cx, |i, cx| i.set_value("80", cx));
-                                    app.modal_state.pf_local_input.update(cx, |i, cx| i.set_value("0", cx));
+                                ListAction::OpenPortForward { context, namespace, kind, name, port } => {
+                                    let tp = port.unwrap_or(80).to_string();
+                                    app.modal_state.pf_target_input.update(cx, |i, cx| i.set_value(tp.clone(), cx));
+                                    app.modal_state.pf_local_input.update(cx, |i, cx| i.set_value("", cx));
                                     app.active_modal = Some(ActiveModal::PortForwards {
                                         prefill_ctx: context,
                                         prefill_ns: namespace,
                                         prefill_kind: kind,
                                         prefill_name: name,
-                                        prefill_port: "80".to_string(),
+                                        prefill_port: tp,
                                     });
+                                    app.modal_state.pf_local_input.update(cx, |i, cx| i.focus(window, cx));
                                     cx.notify();
                                 }
                                 ListAction::Compare(left, right) => {
@@ -2129,7 +2319,7 @@ impl SkiffApp {
                                 }
                                 DetailAction::OpenPortForward { context, namespace, kind, name, port } => {
                                     app.modal_state.pf_target_input.update(cx, |i, cx| i.set_value(port.to_string(), cx));
-                                    app.modal_state.pf_local_input.update(cx, |i, cx| i.set_value("0", cx));
+                                    app.modal_state.pf_local_input.update(cx, |i, cx| i.set_value("", cx));
                                     app.active_modal = Some(ActiveModal::PortForwards {
                                         prefill_ctx: context,
                                         prefill_ns: namespace,
@@ -2137,6 +2327,7 @@ impl SkiffApp {
                                         prefill_name: name,
                                         prefill_port: port.to_string(),
                                     });
+                                    app.modal_state.pf_local_input.update(cx, |i, cx| i.focus(window, cx));
                                     cx.notify();
                                 }
                                 DetailAction::Scale { context, namespace, spec, name, replicas } => {
