@@ -16,6 +16,7 @@ jobs:
   check-and-test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.self_hosted && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "macOS", "ARM64"]') || matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -58,6 +59,8 @@ jobs:
         if: runner.environment != 'self-hosted'
         with:
           key: ci-${{ matrix.target }}
+          # Pull requests restore main's cache but do not save their own copy.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Configure local Cargo target dir (self-hosted)
         if: runner.environment == 'self-hosted'
