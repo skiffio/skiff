@@ -15,23 +15,20 @@ env:
 jobs:
   check-and-test:
     name: ${{ matrix.name }}
-    runs-on: ${{ matrix.self_hosted && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "macOS", "ARM64"]') || matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: macOS (aarch64)
-            os: macos-latest
-            self_hosted: true
+            os: groundbox-macos-6vcpu
             target: aarch64-apple-darwin
           - name: Windows (x86_64)
-            os: windows-latest
-            self_hosted: false
+            os: groundbox-windows-4vcpu
             target: x86_64-pc-windows-msvc
           - name: Linux (x86_64)
-            os: ubuntu-latest
-            self_hosted: false
+            os: groundbox-auto-ci-ubuntu-2604
             target: x86_64-unknown-linux-gnu
 
     steps:
@@ -56,18 +53,10 @@ jobs:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
-        if: runner.environment != 'self-hosted'
         with:
           key: ci-${{ matrix.target }}
           # Pull requests restore main's cache but do not save their own copy.
           save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Configure local Cargo target dir (self-hosted)
-        if: runner.environment == 'self-hosted'
-        shell: bash
-        run: |
-          mkdir -p "$HOME/.cache/skiff-cargo-target/ci"
-          echo "CARGO_TARGET_DIR=$HOME/.cache/skiff-cargo-target/ci" >> "$GITHUB_ENV"
 
       - name: Check
         run: cargo check --target ${{ matrix.target }} --all-targets

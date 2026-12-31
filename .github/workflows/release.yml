@@ -20,7 +20,7 @@ env:
 jobs:
   prepare:
     name: Prepare release metadata
-    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-auto-prepare-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: groundbox-auto-prepare-ubuntu-2604
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
@@ -61,15 +61,15 @@ jobs:
       matrix:
         include:
           - platform: darwin-aarch64
-            os: [self-hosted, macOS, ARM64]
+            os: groundbox-macos-6vcpu
             target: aarch64-apple-darwin
             ext: tar.gz
           - platform: windows-x86_64
-            os: windows-latest
+            os: groundbox-windows-4vcpu
             target: x86_64-pc-windows-msvc
             ext: zip
           - platform: linux-x86_64
-            os: ubuntu-latest
+            os: groundbox-auto-build-ubuntu-2604
             target: x86_64-unknown-linux-gnu
             ext: tar.gz
 
@@ -95,16 +95,8 @@ jobs:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
-        if: runner.environment != 'self-hosted'
         with:
           key: release-${{ matrix.target }}
-
-      - name: Configure local Cargo target dir (self-hosted)
-        if: runner.environment == 'self-hosted'
-        shell: bash
-        run: |
-          mkdir -p "$HOME/.cache/skiff-cargo-target/release"
-          echo "CARGO_TARGET_DIR=$HOME/.cache/skiff-cargo-target/release" >> "$GITHUB_ENV"
 
       - name: Build release binary
         env:
@@ -119,7 +111,7 @@ jobs:
           rm -rf dist && mkdir -p dist
           ASSET="skiff-${{ needs.prepare.outputs.version }}-${{ matrix.platform }}.tar.gz"
           ./scripts/package-macos-app.sh \
-            "${CARGO_TARGET_DIR:-target}/${{ matrix.target }}/release/skiff" \
+            "target/${{ matrix.target }}/release/skiff" \
             "${{ needs.prepare.outputs.version }}" \
             "dist/${ASSET}"
           SHA256="$(shasum -a 256 "dist/${ASSET}" | awk '{print $1}')"
@@ -160,7 +152,7 @@ jobs:
   publish:
     name: Generate latest.json & Publish Release
     needs: [prepare, build]
-    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-auto-publish-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: groundbox-auto-publish-ubuntu-2604
     steps:
       - uses: actions/checkout@v4
         with:
